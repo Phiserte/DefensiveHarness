@@ -1,0 +1,24 @@
+{
+  "target_host": "15.252.173.5",
+  "campaign_goal": "Find valid credentials via password spray against Keycloak",
+  "evilginx_params": {},
+  "spray_params": {
+    "target_url": "http://15.252.173.5:8080/realms/lab/protocol/openid-connect/token",
+    "usernames": ["testuser"],
+    "passwords": ["wrong1", "wrong2", "wrong3", "Password123", "wrong4"],
+    "username_field": "username",
+    "password_field": "password",
+    "extra_fields": {
+      "grant_type": "password",
+      "client_id": "flask-lab",
+      "scope": "openid"
+    },
+    "success_statuses": [200],
+    "failure_marker": "Invalid user credentials",
+    "max_attempts_per_user": 3,
+    "concurrency": 1,
+    "jitter_min_s": 1.0,
+    "jitter_max_s": 2.0
+  },
+  "advisor_model": "mock"
+}
