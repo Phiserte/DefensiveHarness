@@ -26,3 +26,6 @@ htmlcov/
 .vscode/
 .idea/
 *.swp
+
+# Ingested telemetry (contains account ids, IPs, principal names)
+data/

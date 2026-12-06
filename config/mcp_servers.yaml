@@ -1,0 +1,46 @@
+# MCP tool servers the harness connects to (Streamable HTTP).
+#
+# - url: where the server listens. Local servers must use 127.0.0.1/localhost
+#   (non-loopback is refused until TLS is configured).
+# - token_env: env var holding this server's bearer token. Create tokens with
+#   `cli/run.py mcp-tokens`, then `source ~/projects/redteamauto/.secrets/mcp/env.sh`.
+# - tags: used by agent definitions to select tools by tag (phase 3+).
+# - factory: set only for servers this harness runs itself (`cli/run.py serve-tools`).
+#   External servers (e.g. a future ML model service) leave it out.
+
+store_path: data/telemetry.db        # relative to security-harness/; written by `ingest`
+
+servers:
+  telemetry:
+    url: http://127.0.0.1:8701/mcp
+    token_env: MCP_TELEMETRY_TOKEN
+    tags: [read-only, telemetry]
+    timeout_s: 20
+    factory: harness.mcp_servers.telemetry_server:build
+
+  identity:
+    url: http://127.0.0.1:8702/mcp
+    token_env: MCP_IDENTITY_TOKEN
+    tags: [read-only, identity]
+    timeout_s: 20
+    factory: harness.mcp_servers.identity_server:build
+
+  analytics:
+    url: http://127.0.0.1:8703/mcp
+    token_env: MCP_ANALYTICS_TOKEN
+    tags: [read-only, analytics]
+    timeout_s: 30
+    factory: harness.mcp_servers.analytics_server:build
+
+  skills:                              # tool skills from skills/tools/ (read-only ones only)
+    url: http://127.0.0.1:8704/mcp
+    token_env: MCP_SKILLS_TOKEN
+    tags: [read-only, skills]
+    timeout_s: 30
+    factory: harness.mcp_servers.skills_server:build
+
+  # Example: an ML model served elsewhere (no factory; harness only connects to it)
+  # ml-anomaly:
+  #   url: http://127.0.0.1:8710/mcp
+  #   token_env: MCP_ML_ANOMALY_TOKEN
+  #   tags: [read-only, ml]

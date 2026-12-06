@@ -1,0 +1,333 @@
+"""SQLite telemetry store: the one place ingested data lives.
+
+- The **ingest job** opens it writable and upserts events + an IAM snapshot.
+- The **MCP tool servers** open it **read-only** (SQLite ``mode=ro``) and never
+  write. Each query opens its own short-lived connection, so servers are safe
+  to call from multiple threads.
+
+Tables:
+  events      one row per CloudTrail event (indexed columns + full normalized JSON)
+  principals  IAM snapshot: users and roles with their metadata
+  ingest_runs history of ingest runs (when, window, counts)
+
+Swapping SQLite for another backend later only touches this module.
+"""
+
+from __future__ import annotations
+
+import json
+import sqlite3
+import time
+from contextlib import contextmanager
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any, Iterator
+
+HARD_ROW_CAP = 2000   # no single store query returns more than this
+
+_SCHEMA = """
+CREATE TABLE IF NOT EXISTS events (
+    event_id       TEXT PRIMARY KEY,
+    event_time     TEXT NOT NULL,
+    event_name     TEXT NOT NULL,
+    event_source   TEXT,
+    principal      TEXT,
+    principal_type TEXT,
+    access_key_id  TEXT,
+    source_ip      TEXT,
+    aws_region     TEXT,
+    error_code     TEXT,
+    read_only      INTEGER,
+    doc            TEXT NOT NULL,
+    ingested_at    REAL NOT NULL,
+    target_role    TEXT             -- role ARN an AssumeRole* call asked for (requestParameters.roleArn)
+);
+CREATE INDEX IF NOT EXISTS ix_events_time      ON events(event_time);
+CREATE INDEX IF NOT EXISTS ix_events_principal ON events(principal);
+CREATE INDEX IF NOT EXISTS ix_events_name      ON events(event_name);
+CREATE INDEX IF NOT EXISTS ix_events_key       ON events(access_key_id);
+
+CREATE TABLE IF NOT EXISTS principals (
+    arn         TEXT PRIMARY KEY,
+    name        TEXT NOT NULL,
+    kind        TEXT NOT NULL,          -- IAMUser | IAMRole
+    doc         TEXT NOT NULL,
+    snapshot_at REAL NOT NULL
+);
+CREATE INDEX IF NOT EXISTS ix_principals_name ON principals(name);
+
+CREATE TABLE IF NOT EXISTS ingest_runs (
+    id             INTEGER PRIMARY KEY AUTOINCREMENT,
+    started_at     REAL NOT NULL,
+    finished_at    REAL,
+    regions        TEXT,
+    lookback_hours INTEGER,
+    events_fetched INTEGER,
+    events_new     INTEGER,
+    principals     INTEGER,
+    status         TEXT,
+    note           TEXT
+);
+"""
+
+
+@dataclass(frozen=True)
+class EventFilter:
+    """Filters for :meth:`TelemetryStore.query_events`. Empty values are ignored."""
+
+    entity: str = ""          # principal ARN, access key id, or substring of the ARN
+    event_name: str = ""
+    source_ip: str = ""
+    region: str = ""
+    error_only: bool = False
+    since: str = ""           # ISO-8601, inclusive
+    until: str = ""           # ISO-8601, exclusive
+    name_prefix: str = ""     # e.g. "AssumeRole" matches AssumeRole, AssumeRoleWithSAML, ...
+    # Also match ``entity`` against the role an AssumeRole* call targeted, so a
+    # role name finds the events where someone (or some service) assumed it.
+    # Off by default: baselines and stats must only count what the entity itself did.
+    include_target_role: bool = False
+
+
+class TelemetryStore:
+    """Thin, bounded access layer over the SQLite file."""
+
+    def __init__(self, path: str | Path, read_only: bool = True) -> None:
+        self.path = Path(path)
+        self.read_only = read_only
+        if read_only and not self.path.is_file():
+            raise FileNotFoundError(
+                f"telemetry store not found: {self.path} (run `cli/run.py ingest` first)"
+            )
+        if not read_only:
+            self.path.parent.mkdir(parents=True, exist_ok=True)
+            with self._conn() as c:
+                c.executescript(_SCHEMA)
+                _migrate(c)
+        with self._conn() as c:
+            cols = {r["name"] for r in c.execute("PRAGMA table_info(events)")}
+        # A read-only store written by an older ingest has no target_role column:
+        # fall back to reading the role ARN out of the stored JSON (slower, same result).
+        self._target_role_expr = (
+            "target_role" if "target_role" in cols
+            else "json_extract(doc, '$.requestParameters.roleArn')"
+        )
+
+    # ---- connections --------------------------------------------------------
+
+    @contextmanager
+    def _conn(self) -> Iterator[sqlite3.Connection]:
+        if self.read_only:
+            uri = f"file:{self.path.resolve()}?mode=ro"
+            conn = sqlite3.connect(uri, uri=True, timeout=10)
+        else:
+            conn = sqlite3.connect(str(self.path), timeout=10)
+        conn.row_factory = sqlite3.Row
+        try:
+            yield conn
+            if not self.read_only:
+                conn.commit()
+        finally:
+            conn.close()
+
+    def _require_writable(self) -> None:
+        if self.read_only:
+            raise PermissionError("store opened read-only")
+
+    # ---- writes (ingest only) -----------------------------------------------
+
+    def upsert_events(self, events: list[dict[str, Any]]) -> int:
+        """Insert events not already present. Returns how many were new."""
+        self._require_writable()
+        now = time.time()
+        rows = [
+            (
+                e["eventId"], e.get("eventTime", ""), e.get("eventName", ""),
+                e.get("eventSource", ""), e.get("principal", ""), e.get("principalType", ""),
+                e.get("accessKeyId", ""), e.get("sourceIP", ""), e.get("awsRegion", ""),
+                e.get("errorCode", ""), 1 if e.get("readOnly") else 0,
+                json.dumps(e, default=str), now, _target_role(e),
+            )
+            for e in events
+            if e.get("eventId")
+        ]
+        with self._conn() as c:
+            before = c.total_changes
+            c.executemany(
+                "INSERT OR IGNORE INTO events (event_id, event_time, event_name, event_source, "
+                "principal, principal_type, access_key_id, source_ip, aws_region, error_code, "
+                "read_only, doc, ingested_at, target_role) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                rows
+            )
+            return c.total_changes - before
+
+    def replace_principals(self, principals: list[dict[str, Any]]) -> int:
+        """Replace the IAM snapshot with a fresh one."""
+        self._require_writable()
+        now = time.time()
+        with self._conn() as c:
+            c.execute("DELETE FROM principals")
+            c.executemany(
+                "INSERT INTO principals VALUES (?,?,?,?,?)",
+                [(p["arn"], p["name"], p["type"], json.dumps(p, default=str), now)
+                 for p in principals if p.get("arn")],
+            )
+        return len(principals)
+
+    def start_run(self, regions: list[str], lookback_hours: int) -> int:
+        self._require_writable()
+        with self._conn() as c:
+            cur = c.execute(
+                "INSERT INTO ingest_runs (started_at, regions, lookback_hours, status) "
+                "VALUES (?,?,?,?)",
+                (time.time(), ",".join(regions), lookback_hours, "running"),
+            )
+            return int(cur.lastrowid)
+
+    def finish_run(self, run_id: int, *, fetched: int, new: int, principals: int,
+                   status: str = "ok", note: str = "") -> None:
+        self._require_writable()
+        with self._conn() as c:
+            c.execute(
+                "UPDATE ingest_runs SET finished_at=?, events_fetched=?, events_new=?, "
+                "principals=?, status=?, note=? WHERE id=?",
+                (time.time(), fetched, new, principals, status, note[:500], run_id),
+            )
+
+    # ---- reads (tool servers) -----------------------------------------------
+
+    def query_events(self, f: EventFilter, limit: int) -> tuple[list[dict[str, Any]], int]:
+        """Matching events, newest first. Returns (rows[:limit], total_matched)."""
+        limit = max(1, min(int(limit), HARD_ROW_CAP))
+        where, args = _where(f, self._target_role_expr)
+        with self._conn() as c:
+            total = c.execute(f"SELECT COUNT(*) FROM events {where}", args).fetchone()[0]
+            rows = c.execute(
+                f"SELECT doc FROM events {where} ORDER BY event_time DESC LIMIT ?",
+                [*args, limit],
+            ).fetchall()
+        return [json.loads(r["doc"]) for r in rows], int(total)
+
+    def get_event(self, event_id: str) -> dict[str, Any] | None:
+        with self._conn() as c:
+            row = c.execute("SELECT doc FROM events WHERE event_id=?", (event_id,)).fetchone()
+        return json.loads(row["doc"]) if row else None
+
+    def existing_event_ids(self, ids: list[str]) -> set[str]:
+        """Which of ``ids`` exist (used to reject invented evidence)."""
+        ids = [i for i in dict.fromkeys(ids) if i][:HARD_ROW_CAP]
+        if not ids:
+            return set()
+        marks = ",".join("?" * len(ids))
+        with self._conn() as c:
+            rows = c.execute(f"SELECT event_id FROM events WHERE event_id IN ({marks})", ids)
+            return {r["event_id"] for r in rows}
+
+    def event_stats(self, f: EventFilter, top: int = 15) -> dict[str, Any]:
+        where, args = _where(f, self._target_role_expr)
+        top = max(1, min(int(top), 50))
+        with self._conn() as c:
+            def grouped(col: str) -> list[dict[str, Any]]:
+                q = (f"SELECT {col} AS k, COUNT(*) AS n FROM events {where} "
+                     f"GROUP BY {col} ORDER BY n DESC LIMIT ?")
+                return [{"value": r["k"], "count": r["n"]} for r in c.execute(q, [*args, top])]
+            span = c.execute(
+                f"SELECT COUNT(*) AS n, MIN(event_time) AS first, MAX(event_time) AS last, "
+                f"SUM(CASE WHEN error_code != '' THEN 1 ELSE 0 END) AS errors FROM events {where}",
+                args,
+            ).fetchone()
+            return {
+                "total": span["n"], "first_seen": span["first"], "last_seen": span["last"],
+                "errors": span["errors"] or 0,
+                "by_event_name": grouped("event_name"),
+                "by_region": grouped("aws_region"),
+                "by_source_ip": grouped("source_ip"),
+                "by_principal": grouped("principal"),
+            }
+
+    def get_principal(self, arn_or_name: str) -> dict[str, Any] | None:
+        with self._conn() as c:
+            row = c.execute("SELECT doc FROM principals WHERE arn=?", (arn_or_name,)).fetchone()
+            if row is None:
+                row = c.execute(
+                    "SELECT doc FROM principals WHERE name=? ORDER BY kind LIMIT 1", (arn_or_name,)
+                ).fetchone()
+        return json.loads(row["doc"]) if row else None
+
+    def list_principals(self, kind: str = "", limit: int = 200) -> list[dict[str, Any]]:
+        limit = max(1, min(int(limit), HARD_ROW_CAP))
+        with self._conn() as c:
+            if kind:
+                rows = c.execute(
+                    "SELECT doc FROM principals WHERE kind=? ORDER BY name LIMIT ?", (kind, limit)
+                )
+            else:
+                rows = c.execute("SELECT doc FROM principals ORDER BY kind, name LIMIT ?", (limit,))
+            return [json.loads(r["doc"]) for r in rows]
+
+    def snapshot_info(self) -> dict[str, Any]:
+        with self._conn() as c:
+            p = c.execute("SELECT COUNT(*) AS n, MAX(snapshot_at) AS at FROM principals").fetchone()
+            r = c.execute(
+                "SELECT finished_at, status FROM ingest_runs ORDER BY id DESC LIMIT 1"
+            ).fetchone()
+        return {
+            "principals": p["n"],
+            "snapshot_at": p["at"],
+            "last_ingest_finished_at": r["finished_at"] if r else None,
+            "last_ingest_status": r["status"] if r else None,
+        }
+
+
+def _migrate(c: sqlite3.Connection) -> None:
+    """Bring a store created by an older version up to the current schema."""
+    cols = {r["name"] for r in c.execute("PRAGMA table_info(events)")}
+    if "target_role" not in cols:
+        c.execute("ALTER TABLE events ADD COLUMN target_role TEXT")
+        c.execute("UPDATE events SET target_role = "
+                  "NULLIF(json_extract(doc, '$.requestParameters.roleArn'), '')")
+    c.execute("CREATE INDEX IF NOT EXISTS ix_events_target_role ON events(target_role)")
+
+
+def _target_role(e: dict[str, Any]) -> str | None:
+    rp = e.get("requestParameters")
+    arn = rp.get("roleArn") if isinstance(rp, dict) else None
+    return str(arn) if arn else None
+
+
+def _where(f: EventFilter, target_role_expr: str = "target_role") -> tuple[str, list[Any]]:
+    clauses: list[str] = []
+    args: list[Any] = []
+    if f.entity:
+        like = "%" + _escape_like(f.entity) + "%"
+        match = "principal = ? OR access_key_id = ? OR principal LIKE ? ESCAPE '\\'"
+        args += [f.entity, f.entity, like]
+        if f.include_target_role:
+            match += f" OR {target_role_expr} = ? OR {target_role_expr} LIKE ? ESCAPE '\\'"
+            args += [f.entity, like]
+        clauses.append(f"({match})")
+    if f.event_name:
+        clauses.append("event_name = ?")
+        args.append(f.event_name)
+    if f.name_prefix:
+        clauses.append("event_name LIKE ? ESCAPE '\\'")
+        args.append(_escape_like(f.name_prefix) + "%")
+    if f.source_ip:
+        clauses.append("source_ip = ?")
+        args.append(f.source_ip)
+    if f.region:
+        clauses.append("aws_region = ?")
+        args.append(f.region)
+    if f.error_only:
+        clauses.append("error_code != ''")
+    if f.since:
+        clauses.append("event_time >= ?")
+        args.append(f.since)
+    if f.until:
+        clauses.append("event_time < ?")
+        args.append(f.until)
+    return ("WHERE " + " AND ".join(clauses)) if clauses else "", args
+
+
+def _escape_like(s: str) -> str:
+    return s.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")

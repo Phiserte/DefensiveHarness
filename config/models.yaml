@@ -1,0 +1,44 @@
+# Model configuration for the harness.
+#
+# Agents refer to a PROFILE NAME (e.g. reasoning-free), never a model id.
+# To change models, edit this file; no code changes.
+#
+# ACTIVE: Google Gemini API (OpenAI-compatible endpoint), free tier.
+# The Google key is read from OPENROUTER_API_KEY (variable name kept on purpose,
+# set in .secrets/openrouter/env.sh).
+# Free-tier limits for gemini-3.5-flash-lite (AI Studio, 2026-12-06):
+#   15 requests/min, 250K tokens/min, 500 requests/day.
+# A full supervisor case is ~20-25 requests, peak ~10/min, ~90K tokens/min.
+#
+# DATA NOTE: on the free tier Google may use prompts to improve its products.
+# Send only lab data (this sends the lab account id, ARNs and IPs).
+
+provider: gemini
+base_url: https://generativelanguage.googleapis.com/v1beta/openai
+api_key_env: OPENROUTER_API_KEY     # holds the Google AI Studio key; never put the key here
+timeout_s: 60
+max_retries: 3                      # retries for 429/5xx/timeouts
+max_wait_s: 30                      # never wait longer than this between retries
+require_free: false                 # OpenRouter-only check; Gemini free vs paid = project billing
+
+profiles:
+  reasoning-free:                   # name kept so agent YAML files need no change
+    model: gemini-3.5-flash-lite
+    temperature: 0.1
+    max_output_tokens: 4000
+
+# ---- OpenRouter (previous setup) -----------------------------------------------
+# To switch back: put the OpenRouter key back in env.sh and use these values.
+#
+# provider: openrouter
+# base_url: https://openrouter.ai/api/v1
+# api_key_env: OPENROUTER_API_KEY
+# app_title: security-harness
+# require_free: true                # refuse non-":free" ids
+# profiles:
+#   reasoning-free:
+#     model: nvidia/nemotron-3-ultra-550b-a55b:free
+#     fallbacks: []
+#     temperature: 0.1
+#     max_output_tokens: 4000
+# Free tier: 20 requests/minute; 50/day (1000/day after buying >= 10 credits).

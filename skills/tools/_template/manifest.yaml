@@ -1,0 +1,17 @@
+# Copy this folder to skills/tools/<your_skill_name>/ (snake_case, same as `name`).
+name: your_skill_name
+kind: tool
+version: 1
+entrypoint: runner.py:run
+read_only: true            # false => not served until the approval gate exists
+escalation: none           # none | outward (outward = acts on a live target)
+requires_target: false     # true => args.target_host must pass config/lab_targets.toml
+
+parameters:                # JSON Schema; validated on every call
+  type: object
+  properties:
+    example:
+      type: string
+      description: What this input means.
+  required: []
+  additionalProperties: false
