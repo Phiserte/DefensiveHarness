@@ -36,6 +36,7 @@ class Item:
     text: str = ""
     depth: int = 0
     detail: list[str] = field(default_factory=list)
+    data: dict[str, Any] = field(default_factory=dict)   # raw monitor fields (for the summary)
 
 
 def _fields(rest: str) -> dict[str, str]:
@@ -125,7 +126,7 @@ def _monitor_item(d: dict[str, Any]) -> Item | None:
     if ev == "alert_queued":
         who = str(d.get("principal", "")).split(":", 5)[-1]
         return Item("alert", "◆", f"ALERT  {d.get('rule')} · {d.get('level')}",
-                    f"{who} · {d.get('matches')} events")
+                    f"{who} · {d.get('matches')} events", data=d)
     if ev == "investigating":
         return Item("start", "▶", "INVESTIGATE", f"{d.get('rule')} · {d.get('level')} · "
                                                   f"attempt {d.get('attempt')}")
@@ -133,7 +134,8 @@ def _monitor_item(d: dict[str, Any]) -> Item | None:
         bad = str(d.get("verdict")) not in ("dismiss", "benign", "false_positive")
         item = Item("verdict_bad" if bad else "verdict_ok", "✔" if not bad else "⚠",
                     f"VERDICT  {d.get('verdict')} · {d.get('confidence')}",
-                    f"{d.get('tokens'):,} tokens" if isinstance(d.get("tokens"), int) else "")
+                    f"{d.get('tokens'):,} tokens" if isinstance(d.get("tokens"), int) else "",
+                    data=d)
         if d.get("summary"):
             item.detail.append(str(d["summary"])[:400])
         item.detail += [f"• {x.get('detail', '')[:160]}" for x in (d.get("findings") or [])[:3]]
@@ -151,21 +153,87 @@ def _monitor_item(d: dict[str, Any]) -> Item | None:
     return None
 
 
-def render(item: Item, ts: float, color: bool = True) -> str:
-    stamp = time.strftime("%H:%M:%S", time.localtime(ts))
+def _text(item: Item, ts: float):
+    from rich.text import Text
+
     pad = "  " * item.depth
-    line = f"{stamp}  {pad}{item.icon} {item.head}"
+    t = Text()
+    t.append(time.strftime("%H:%M:%S", time.localtime(ts)) + "  ", style="dim")
+    t.append(pad)
+    t.append(f"{item.icon} {item.head}", style=_STYLE[item.kind])
     if item.text:
-        line += f"   {item.text}"
-    detail = "".join(f"\n{' ' * 10}{pad}  {d}" for d in item.detail)
-    if not color:
-        return line + detail
-    esc = {"bold yellow": "1;33", "bold cyan": "1;36", "dim": "2", "blue": "34", "green": "32",
-           "bold red": "1;31", "bold green": "1;32", "magenta": "35", "dim cyan": "2;36"}
-    code = esc[_STYLE[item.kind]]
-    return f"\x1b[2m{stamp}\x1b[0m  {pad}\x1b[{code}m{item.icon} {item.head}\x1b[0m" + \
-           (f"   \x1b[2m{item.text}\x1b[0m" if item.text else "") + \
-           "".join(f"\n{' ' * 10}{pad}  \x1b[2m{d}\x1b[0m" for d in item.detail)
+        t.append("   " + item.text, style="dim")
+    return t
+
+
+def _renderables(item: Item, ts: float) -> list[Any]:
+    from rich.panel import Panel
+    from rich.text import Text
+
+    out: list[Any] = [_text(item, ts)]
+    if item.detail and item.kind.startswith("verdict"):
+        body = Text("\n".join(item.detail))
+        border = "green" if item.kind == "verdict_ok" else "red"
+        out.append(Panel(body, title=item.head, title_align="left", border_style=border,
+                         padding=(0, 1)))
+    elif item.detail:
+        out.extend(Text(" " * 10 + d, style="dim") for d in item.detail)
+    if item.kind == "alert":
+        out.insert(0, Text(""))
+    return out
+
+
+def render(item: Item, ts: float, color: bool = True) -> str:
+    """The item as a string (plain, or with Rich styling) - used by tests and --no-follow pipes."""
+    import io
+
+    from rich.console import Console
+
+    buf = io.StringIO()
+    con = Console(file=buf, force_terminal=color, no_color=not color, width=110, highlight=False)
+    for r in _renderables(item, ts):
+        con.print(r)
+    return buf.getvalue().rstrip("\n")
+
+
+@dataclass
+class Stats:
+    alerts: int = 0
+    investigations: int = 0
+    tokens: int = 0
+    tool_calls: int = 0
+    denied: int = 0
+    verdicts: dict[str, int] = field(default_factory=dict)
+
+    def add(self, item: Item) -> None:
+        if item.kind == "alert":
+            self.alerts += 1
+        elif item.head == "INVESTIGATE":
+            self.investigations += 1
+        elif item.kind == "tool":
+            self.tool_calls += 1
+        elif item.icon == "✖" and "DENIED" in item.text:
+            self.denied += 1
+        elif item.kind.startswith("verdict"):
+            v = str(item.data.get("verdict", "?"))
+            self.verdicts[v] = self.verdicts.get(v, 0) + 1
+            self.tokens += int(item.data.get("tokens") or 0)
+
+
+def _summary(stats: Stats, con: Any) -> None:
+    from rich.table import Table
+
+    t = Table(title="session summary", title_justify="left", show_header=False, box=None, pad_edge=False)
+    t.add_column(style="dim")
+    t.add_column(justify="right")
+    t.add_row("alerts queued", str(stats.alerts))
+    t.add_row("investigations", str(stats.investigations))
+    t.add_row("tool calls", str(stats.tool_calls))
+    t.add_row("denied by policy", str(stats.denied))
+    t.add_row("tokens (verdicts)", f"{stats.tokens:,}")
+    t.add_row("verdicts", ", ".join(f"{k}×{v}" for k, v in sorted(stats.verdicts.items())) or "-")
+    con.print()
+    con.print(t)
 
 
 def _since_ms(spec: str) -> int:
@@ -220,9 +288,15 @@ def run_watch(args: Any, client: Any = None, out: Any = None) -> int:
     else:
         ClientError = BotoCoreError = ()  # type: ignore[assignment]
     start = _since_ms(args.since)
+    from rich.console import Console
+    from rich.panel import Panel
+
+    con = Console(file=out, force_terminal=color, no_color=not color, highlight=False)
+    stats = Stats()
     if not args.raw:
-        print(f"watching {args.group} (since {args.since}"
-              f"{'' if args.no_follow else '; ctrl-c to stop'})", file=sys.stderr)
+        con.print(Panel(f"[bold]{args.group}[/]  ·  since {args.since}  ·  "
+                        + ("snapshot" if args.no_follow else "live (ctrl-c to stop)"),
+                        title="soc watch", title_align="left", border_style="cyan", padding=(0, 1)))
     try:
         for e in stream(client, args.group, start, follow=not args.no_follow):
             msg = e["message"]
@@ -233,10 +307,14 @@ def run_watch(args: Any, client: Any = None, out: Any = None) -> int:
                 continue
             item = parse_line(msg)
             if item:
-                print(render(item, e["timestamp"] / 1000, color), file=out, flush=True)
+                stats.add(item)
+                for r in _renderables(item, e["timestamp"] / 1000):
+                    con.print(r)
     except KeyboardInterrupt:
-        return 0
+        pass
     except (BotoCoreError, ClientError) as exc:
         print(f"could not read the log group {args.group}: {exc}", file=sys.stderr)
         return 1
+    if not args.raw:
+        _summary(stats, con)
     return 0

@@ -85,3 +85,17 @@ def test_run_watch_prints_formatted_feed_and_raw():
     a.raw = True
     run_watch(a, client=FakeLogs([{"events": ev}]), out=raw)
     assert "HTTP Request" in raw.getvalue()
+
+
+def test_verdict_is_a_panel_and_summary_counts_the_session():
+    ev = [{"eventId": "1", "timestamp": 1000, "message": json.dumps({"event": "alert_queued", "rule": "R", "level": "low", "principal": "p", "matches": 1})},
+          {"eventId": "2", "timestamp": 2000, "message": json.dumps({"event": "investigating", "rule": "R", "level": "low", "attempt": 1})},
+          {"eventId": "3", "timestamp": 3000, "message": '[run] tool_call          tool=get_event args={"a": 1} decision=allow'},
+          {"eventId": "4", "timestamp": 4000, "message": '[run] tool_denied        tool=run_remediation args={} reason=outward'},
+          {"eventId": "5", "timestamp": 5000, "message": json.dumps({"event": "investigated", "verdict": "escalate", "confidence": 0.9, "tokens": 500, "summary": "bad things", "findings": []})}]
+    ns = argparse.Namespace(group="g", region=None, since="1h", no_follow=True, raw=False, no_color=True, grep=None)
+    out = io.StringIO()
+    run_watch(ns, client=FakeLogs([{"events": ev}]), out=out)
+    text = out.getvalue()
+    assert "soc watch" in text and "╭" in text and "bad things" in text
+    assert "alerts queued" in text and "denied by policy" in text and "escalate×1" in text and "500" in text

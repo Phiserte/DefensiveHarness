@@ -16,6 +16,7 @@ dependencies = [
     "mcp>=2.3,<3",
     "uvicorn>=0.30",
     "pySigma>=2.0,<3",
+    "rich>=13.7",
 ]
 
 [project.optional-dependencies]
