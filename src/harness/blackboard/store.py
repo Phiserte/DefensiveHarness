@@ -5,8 +5,9 @@ same board. Agents coordinate through it, never by calling each other for result
 
 Rules enforced here (the gate additionally checks which kinds an agent may write):
 
-- **Append-only.** There is no update or delete method, and SQLite triggers
-  refuse UPDATE/DELETE on entries, so not even a bug can rewrite history.
+- **Append-only.** There is no update or delete method, and database triggers
+  (SQLite and Postgres) refuse UPDATE/DELETE on entries, so not even a bug can
+  rewrite history.
   A correction is a new entry with ``supersedes``; ``read`` returns the latest view.
 - **Typed.** ``kind`` is one of ``KINDS``. Facts, findings and actors must cite
   evidence; findings, actors and decisions need a confidence; a decision starts
@@ -22,13 +23,13 @@ Entry ids are integers, shown to models as ``bb:<id>``.
 from __future__ import annotations
 
 import json
-import sqlite3
 import time
 import uuid
-from contextlib import contextmanager
 from dataclasses import asdict, dataclass, field, replace
 from pathlib import Path
-from typing import Any, Callable, Iterator
+from typing import Any, Callable
+
+from harness.db import Database, IntegrityError, is_postgres
 
 DEFAULT_PATH = Path(__file__).resolve().parents[3] / "data" / "blackboard.db"
 
@@ -46,7 +47,7 @@ MAX_READ = 200
 # Returns the subset of ids that exist, or None if the store can't be checked.
 EvidenceChecker = Callable[[list[str]], "set[str] | None"]
 
-_SCHEMA = """
+_SQLITE_SCHEMA = """
 CREATE TABLE IF NOT EXISTS cases (
     case_id    TEXT PRIMARY KEY,
     created_at REAL NOT NULL,
@@ -83,6 +84,46 @@ BEGIN SELECT RAISE(ABORT, 'blackboard is append-only'); END;
 CREATE TRIGGER IF NOT EXISTS resolutions_no_delete BEFORE DELETE ON resolutions
 BEGIN SELECT RAISE(ABORT, 'blackboard is append-only'); END;
 """
+
+_PG_SCHEMA = [
+    """CREATE TABLE IF NOT EXISTS cases (
+        case_id    TEXT PRIMARY KEY,
+        created_at DOUBLE PRECISION NOT NULL,
+        title      TEXT NOT NULL,
+        alert      TEXT NOT NULL
+    )""",
+    """CREATE TABLE IF NOT EXISTS entries (
+        id           BIGSERIAL PRIMARY KEY,
+        case_id      TEXT NOT NULL REFERENCES cases(case_id),
+        kind         TEXT NOT NULL,
+        content      TEXT NOT NULL,
+        evidence_ids TEXT NOT NULL,
+        confidence   DOUBLE PRECISION,
+        author       TEXT NOT NULL,
+        run_id       TEXT,
+        provenance   TEXT NOT NULL,
+        supersedes   BIGINT REFERENCES entries(id),
+        ts           DOUBLE PRECISION NOT NULL,
+        blocking     INTEGER NOT NULL DEFAULT 0
+    )""",
+    "CREATE INDEX IF NOT EXISTS ix_entries_case ON entries(case_id, id)",
+    """CREATE TABLE IF NOT EXISTS resolutions (
+        question_id BIGINT PRIMARY KEY REFERENCES entries(id),
+        answer_id   BIGINT NOT NULL REFERENCES entries(id),
+        author      TEXT NOT NULL,
+        run_id      TEXT,
+        ts          DOUBLE PRECISION NOT NULL
+    )""",
+    """CREATE OR REPLACE FUNCTION blackboard_append_only() RETURNS trigger AS $$
+    BEGIN RAISE EXCEPTION 'blackboard is append-only'; END;
+    $$ LANGUAGE plpgsql""",
+    "DROP TRIGGER IF EXISTS entries_append_only ON entries",
+    """CREATE TRIGGER entries_append_only BEFORE UPDATE OR DELETE ON entries
+       FOR EACH ROW EXECUTE FUNCTION blackboard_append_only()""",
+    "DROP TRIGGER IF EXISTS resolutions_append_only ON resolutions",
+    """CREATE TRIGGER resolutions_append_only BEFORE UPDATE OR DELETE ON resolutions
+       FOR EACH ROW EXECUTE FUNCTION blackboard_append_only()""",
+]
 
 
 class BlackboardError(ValueError):
@@ -135,25 +176,25 @@ class WriteOutcome:
 class Blackboard:
     def __init__(self, path: str | Path = DEFAULT_PATH,
                  evidence_checker: EvidenceChecker | None = None) -> None:
-        self.path = Path(path)
-        self.path.parent.mkdir(parents=True, exist_ok=True)
+        """``path`` is a SQLite file, or a ``postgresql://`` URL for Postgres."""
+        self.postgres = is_postgres(path)
+        if not self.postgres:
+            Path(path).parent.mkdir(parents=True, exist_ok=True)
+        self._db = Database(path)
+        self.path = self._db.path           # None for Postgres
         self._check_evidence = evidence_checker
-        with self._conn() as c:
-            c.executescript(_SCHEMA)
-            cols = {r["name"] for r in c.execute("PRAGMA table_info(entries)")}
-            if "blocking" not in cols:      # older boards: add the column (no rewrite of rows)
-                c.execute("ALTER TABLE entries ADD COLUMN blocking INTEGER NOT NULL DEFAULT 0")
+        self._db.run_schema(sqlite=_SQLITE_SCHEMA, postgres=_PG_SCHEMA)
+        if not self.postgres:
+            with self._db.connect() as c:
+                cols = {r["name"] for r in c.execute("PRAGMA table_info(entries)")}
+                if "blocking" not in cols:  # older boards: add the column (no rewrite of rows)
+                    c.execute("ALTER TABLE entries ADD COLUMN blocking INTEGER NOT NULL DEFAULT 0")
 
-    @contextmanager
-    def _conn(self) -> Iterator[sqlite3.Connection]:
-        conn = sqlite3.connect(str(self.path), timeout=10)
-        conn.row_factory = sqlite3.Row
-        conn.execute("PRAGMA foreign_keys = ON")
-        try:
-            yield conn
-            conn.commit()
-        finally:
-            conn.close()
+    def _conn(self):
+        return self._db.connect()
+
+    def close(self) -> None:
+        self._db.close()
 
     # ---- cases ----------------------------------------------------------------
 
@@ -163,31 +204,32 @@ class Blackboard:
         cid = case_id or ("case-" + time.strftime("%Y%m%dT%H%M%S") + "-" + uuid.uuid4().hex[:6])
         title = (title or _alert_title(alert))[:200]
         with self._conn() as c:
-            c.execute("INSERT OR IGNORE INTO cases VALUES (?,?,?,?)",
+            c.execute("INSERT INTO cases VALUES (?,?,?,?) ON CONFLICT DO NOTHING",
                       (cid, time.time(), title, json.dumps(alert, default=str)[:20000]))
         return cid
 
     def case_exists(self, case_id: str) -> bool:
         with self._conn() as c:
-            return c.execute("SELECT 1 FROM cases WHERE case_id=?", (case_id,)).fetchone() is not None
+            return bool(c.execute("SELECT 1 AS x FROM cases WHERE case_id=?", (case_id,)))
 
     def get_case(self, case_id: str) -> dict[str, Any] | None:
         with self._conn() as c:
-            r = c.execute("SELECT * FROM cases WHERE case_id=?", (case_id,)).fetchone()
-            if r is None:
+            found = c.execute("SELECT * FROM cases WHERE case_id=?", (case_id,))
+            if not found:
                 return None
-            n = c.execute("SELECT COUNT(*) FROM entries WHERE case_id=?", (case_id,)).fetchone()[0]
+            r = found[0]
+            n = c.execute("SELECT COUNT(*) AS n FROM entries WHERE case_id=?", (case_id,))[0]["n"]
         return {"case_id": r["case_id"], "created_at": r["created_at"], "title": r["title"],
-                "alert": json.loads(r["alert"]), "entries": n}
+                "alert": json.loads(r["alert"]), "entries": int(n)}
 
     def list_cases(self, limit: int = 50) -> list[dict[str, Any]]:
         with self._conn() as c:
             rows = c.execute(
                 "SELECT c.case_id, c.created_at, c.title, COUNT(e.id) AS n FROM cases c "
                 "LEFT JOIN entries e ON e.case_id = c.case_id GROUP BY c.case_id "
-                "ORDER BY c.created_at DESC LIMIT ?", (max(1, min(limit, 500)),)).fetchall()
+                "ORDER BY c.created_at DESC LIMIT ?", (max(1, min(limit, 500)),))
         return [{"case_id": r["case_id"], "created_at": r["created_at"], "title": r["title"],
-                 "entries": r["n"]} for r in rows]
+                 "entries": int(r["n"])} for r in rows]
 
     # ---- writes ---------------------------------------------------------------
 
@@ -217,22 +259,17 @@ class Blackboard:
 
         now = time.time()
         with self._conn() as c:
-            count = c.execute("SELECT COUNT(*) FROM entries WHERE case_id=?", (case_id,)).fetchone()[0]
+            count = c.execute("SELECT COUNT(*) AS n FROM entries WHERE case_id=?", (case_id,))[0]["n"]
             if count + len(clean) > MAX_ENTRIES_PER_CASE:
                 raise BlackboardError(f"case is full ({MAX_ENTRIES_PER_CASE} entries)")
             for e in clean:
                 if e.supersedes is not None:
-                    row = c.execute("SELECT case_id FROM entries WHERE id=?", (e.supersedes,)).fetchone()
-                    if row is None or row["case_id"] != case_id:
+                    found = c.execute("SELECT case_id FROM entries WHERE id=?", (e.supersedes,))
+                    if not found or found[0]["case_id"] != case_id:
                         raise BlackboardError(f"supersedes bb:{e.supersedes} is not an entry of this case")
             new_ids = []
             for e in clean:
-                cur = c.execute(
-                    "INSERT INTO entries (case_id, kind, content, evidence_ids, confidence, author, "
-                    "run_id, provenance, supersedes, ts, blocking) VALUES (?,?,?,?,?,?,?,?,?,?,?)",
-                    (case_id, e.kind, e.content, json.dumps(e.evidence_ids), e.confidence,
-                     author[:200], run_id, provenance, e.supersedes, now, int(e.blocking)))
-                new_ids.append(int(cur.lastrowid))
+                new_ids.append(_insert_entry(c, case_id, e, author, run_id, provenance, now))
         return [self.get(i) for i in new_ids]          # type: ignore[misc]
 
     def write_each(self, case_id: str, entries: list[NewEntry], *, author: str,
@@ -287,23 +324,18 @@ class Blackboard:
         now = time.time()
         written: list[tuple[int, int, bool]] = []
         with self._conn() as c:
-            count = c.execute("SELECT COUNT(*) FROM entries WHERE case_id=?", (case_id,)).fetchone()[0]
+            count = c.execute("SELECT COUNT(*) AS n FROM entries WHERE case_id=?", (case_id,))[0]["n"]
             for i, e, n in pending:
                 if count + len(written) >= MAX_ENTRIES_PER_CASE:
                     outcomes[i] = WriteOutcome(i, error=f"case is full ({MAX_ENTRIES_PER_CASE} entries)")
                     continue
                 if e.supersedes is not None:
-                    row = c.execute("SELECT case_id FROM entries WHERE id=?", (e.supersedes,)).fetchone()
-                    if row is None or row["case_id"] != case_id:
+                    found = c.execute("SELECT case_id FROM entries WHERE id=?", (e.supersedes,))
+                    if not found or found[0]["case_id"] != case_id:
                         outcomes[i] = WriteOutcome(
                             i, error=f"supersedes bb:{e.supersedes} is not an entry of this case")
                         continue
-                cur = c.execute(
-                    "INSERT INTO entries (case_id, kind, content, evidence_ids, confidence, author, "
-                    "run_id, provenance, supersedes, ts, blocking) VALUES (?,?,?,?,?,?,?,?,?,?,?)",
-                    (case_id, e.kind, e.content, json.dumps(e.evidence_ids), e.confidence,
-                     author[:200], run_id, provenance, e.supersedes, now, int(e.blocking)))
-                written.append((i, int(cur.lastrowid), n))
+                written.append((i, _insert_entry(c, case_id, e, author, run_id, provenance, now), n))
         for i, entry_id, n in written:
             outcomes[i] = WriteOutcome(i, entry=self.get(entry_id), stored_as_note=n)
         return [outcomes[i] for i in sorted(outcomes)]
@@ -312,8 +344,10 @@ class Blackboard:
                 run_id: str | None = None) -> None:
         """Mark a question answered by another entry of the same case."""
         with self._conn() as c:
-            q = c.execute("SELECT case_id, kind FROM entries WHERE id=?", (question_id,)).fetchone()
-            a = c.execute("SELECT case_id, kind FROM entries WHERE id=?", (answer_id,)).fetchone()
+            qr = c.execute("SELECT case_id, kind FROM entries WHERE id=?", (question_id,))
+            ar = c.execute("SELECT case_id, kind FROM entries WHERE id=?", (answer_id,))
+            q = qr[0] if qr else None
+            a = ar[0] if ar else None
             if q is None or q["case_id"] != case_id:
                 raise BlackboardError(f"bb:{question_id} is not an entry of this case")
             if q["kind"] != "question":
@@ -325,7 +359,7 @@ class Blackboard:
             try:
                 c.execute("INSERT INTO resolutions VALUES (?,?,?,?,?)",
                           (question_id, answer_id, author[:200], run_id, time.time()))
-            except sqlite3.IntegrityError:
+            except IntegrityError:
                 raise BlackboardError(f"bb:{question_id} is already resolved") from None
 
     # ---- reads ----------------------------------------------------------------
@@ -358,12 +392,13 @@ class Blackboard:
             where += " AND e.content LIKE ? ESCAPE '\\'"
             args.append("%" + _escape_like(text) + "%")
         if evidence_id:
-            where += " AND EXISTS (SELECT 1 FROM json_each(e.evidence_ids) j WHERE j.value = ?)"
-            args.append(evidence_id)
+            # evidence_ids is stored as a JSON list of strings, so an id appears as "<id>".
+            where += " AND e.evidence_ids LIKE ? ESCAPE '\\'"
+            args.append('%"' + _escape_like(json.dumps(evidence_id)[1:-1]) + '"%')
         with self._conn() as c:
             return self._select(c, where, args, True, max(1, min(limit, MAX_READ)))
 
-    def _select(self, c: sqlite3.Connection, where: str, args: list[Any],
+    def _select(self, c: Any, where: str, args: list[Any],
                 include_superseded: bool, limit: int) -> list[Entry]:
         sql = (
             "SELECT e.*, (SELECT MIN(s.id) FROM entries s WHERE s.supersedes = e.id) AS superseded_by, "
@@ -375,6 +410,16 @@ class Blackboard:
             sql += " AND NOT EXISTS (SELECT 1 FROM entries s WHERE s.supersedes = e.id)"
         sql += " ORDER BY e.id LIMIT ?"
         return [_row_to_entry(r) for r in c.execute(sql, [*args, limit])]
+
+
+def _insert_entry(c: Any, case_id: str, e: "NewEntry", author: str, run_id: str | None,
+                  provenance: str, now: float) -> int:
+    rows = c.execute(
+        "INSERT INTO entries (case_id, kind, content, evidence_ids, confidence, author, "
+        "run_id, provenance, supersedes, ts, blocking) VALUES (?,?,?,?,?,?,?,?,?,?,?) RETURNING id",
+        (case_id, e.kind, e.content, json.dumps(e.evidence_ids), e.confidence,
+         author[:200], run_id, provenance, e.supersedes, now, int(e.blocking)))
+    return int(rows[0]["id"])
 
 
 # ---- helpers -------------------------------------------------------------------
@@ -435,7 +480,7 @@ def _parse_ref(ref: Any) -> int:
 parse_ref = _parse_ref
 
 
-def _row_to_entry(r: sqlite3.Row) -> Entry:
+def _row_to_entry(r: dict[str, Any]) -> Entry:
     return Entry(id=r["id"], case_id=r["case_id"], kind=r["kind"], content=r["content"],
                  evidence_ids=json.loads(r["evidence_ids"]), confidence=r["confidence"],
                  author=r["author"], run_id=r["run_id"], provenance=r["provenance"],

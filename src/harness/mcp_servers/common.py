@@ -233,6 +233,7 @@ def load_servers_config(path: str | Path | None = None) -> ServersConfig:
 
 def _build_app(entry: ServerEntry, store_path: Path) -> Any:
     """Import the server factory, build its MCP app, wrap it with token auth."""
+    from harness.db import database_url
     from harness.ingest.store import TelemetryStore
 
     if entry.host not in _LOOPBACK:
@@ -246,7 +247,7 @@ def _build_app(entry: ServerEntry, store_path: Path) -> Any:
                          "(run `cli/run.py mcp-tokens` and source the env file)")
     module_name, _, func = entry.factory.partition(":")
     build = getattr(importlib.import_module(module_name), func)
-    mcp_server = build(TelemetryStore(store_path, read_only=True))
+    mcp_server = build(TelemetryStore(database_url() or store_path, read_only=True))
     app = mcp_server.streamable_http_app(
         streamable_http_path=entry.path,
         stateless_http=True,     # each tool call is independent; no session state kept

@@ -36,7 +36,8 @@ class IngestError(RuntimeError):
 @dataclass
 class IngestConfig:
     harness_role_arn: str
-    regions: list[str] = field(default_factory=lambda: ["us-east-1"])
+    # Mumbai is home; IAM/STS global events are recorded in us-east-1, so read both.
+    regions: list[str] = field(default_factory=lambda: ["ap-south-1", "us-east-1"])
     lookback_hours: int = 24
     max_events_per_region: int = 500
     external_id: str = ""
@@ -270,7 +271,9 @@ def run_ingest(
     cfg: IngestConfig, store_path: str | Path, base_session: Any | None = None
 ) -> dict[str, Any]:
     """Run one ingest. Returns a summary dict."""
-    store = TelemetryStore(store_path, read_only=False)
+    from harness.db import database_url
+
+    store = TelemetryStore(database_url() or store_path, read_only=False)
     run_id = store.start_run(cfg.regions, cfg.lookback_hours)
     fetched = new = principals = 0
     try:

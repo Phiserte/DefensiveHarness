@@ -42,13 +42,16 @@ class RunSetupError(RuntimeError):
 
 def _evidence_checker(servers_config: str | Path | None):
     """Read-only lookup of event ids in the local store, or None if there is no store."""
+    from harness.db import database_url
     from harness.ingest.store import TelemetryStore
     from harness.mcp_servers.common import load_servers_config
 
-    path = load_servers_config(servers_config).store_path
-    if not Path(path).is_file():
-        return None
-    store = TelemetryStore(path, read_only=True)
+    target: Any = database_url()            # Postgres when configured, else the SQLite file
+    if target is None:
+        target = load_servers_config(servers_config).store_path
+        if not Path(target).is_file():
+            return None
+    store = TelemetryStore(target, read_only=True)
 
     def check(ids: list[str]) -> set[str] | None:
         try:
@@ -94,9 +97,8 @@ async def run_agent(name: str, alert: dict[str, Any], *, approve: str = "deny",
                     blackboard: str | Path | None = None,
                     case_id: str | None = None,
                     echo: bool = True) -> AgentResult:
-    from langgraph.checkpoint.sqlite.aio import AsyncSqliteSaver
-
     from harness.blackboard import Blackboard
+    from harness.db import database_url
     from harness.models.config import load_models
     from harness.models.provider import ProviderError
     from harness.runtime.registry import AgentRegistry
@@ -114,7 +116,8 @@ async def run_agent(name: str, alert: dict[str, Any], *, approve: str = "deny",
     except ProviderError as exc:
         raise RunSetupError(f"models config: {exc}") from None
     evidence_checker = _evidence_checker(servers_config)
-    board = Blackboard(Path(blackboard) if blackboard else DEFAULT_BLACKBOARD,
+    db_url = database_url()                 # one Postgres database for everything, if set
+    board = Blackboard(Path(blackboard) if blackboard else (db_url or DEFAULT_BLACKBOARD),
                        evidence_checker=evidence_checker)
     if case_id and not board.case_exists(case_id):
         raise RunSetupError(f"unknown case {case_id!r}")
@@ -123,6 +126,16 @@ async def run_agent(name: str, alert: dict[str, Any], *, approve: str = "deny",
     env = RunEnv(registry=registry, models=models, knowledge=knowledge, bus=bus, board=board,
                  evidence_checker=evidence_checker, echo=echo)
     await prepare_env(env)
+
+    if db_url and not checkpoints:
+        from langgraph.checkpoint.postgres.aio import AsyncPostgresSaver
+
+        async with AsyncPostgresSaver.from_conn_string(db_url) as saver:
+            await saver.setup()             # creates the checkpoint tables if missing
+            env.saver = saver
+            return await run_in_env(env, name, alert, case_id=case_id, approve=approve)
+
+    from langgraph.checkpoint.sqlite.aio import AsyncSqliteSaver
 
     ckpt = Path(checkpoints) if checkpoints else DEFAULT_CHECKPOINTS
     ckpt.parent.mkdir(parents=True, exist_ok=True)

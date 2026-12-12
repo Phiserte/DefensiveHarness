@@ -288,9 +288,10 @@ def _run_case(args: argparse.Namespace) -> None:
     import time as _time
 
     from harness.blackboard import Blackboard
+    from harness.db import database_url
     from harness.runtime.runner import DEFAULT_BLACKBOARD
 
-    board = Blackboard(args.blackboard or DEFAULT_BLACKBOARD)
+    board = Blackboard(args.blackboard or database_url() or DEFAULT_BLACKBOARD)
     if args.case_id in (None, "list"):
         for c in board.list_cases():
             when = _time.strftime("%Y-%m-%d %H:%M", _time.localtime(c["created_at"]))
@@ -381,7 +382,7 @@ def main() -> None:
     # --- ingest subcommand ---
     ing = sub.add_parser("ingest", help="Load CloudTrail + IAM snapshot into the local store")
     ing.add_argument("--role-arn", help="Read-only harness role (or env SOC_HARNESS_ROLE_ARN)")
-    ing.add_argument("--regions", default="us-east-1,eu-west-1")
+    ing.add_argument("--regions", default="ap-south-1,us-east-1,eu-west-1")
     ing.add_argument("--hours", type=int, default=24, help="Lookback window")
     ing.add_argument("--max-events", type=int, default=500, help="Cap per region")
     ing.add_argument("--no-iam", action="store_true", help="Skip the IAM snapshot")

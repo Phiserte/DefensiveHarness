@@ -38,7 +38,7 @@ if [[ "$SKIP_LLM" != 1 ]]; then
 fi
 # shellcheck disable=SC1091
 source "$SECRETS/aws/env.sh" >/dev/null
-export AWS_DEFAULT_REGION="${AWS_DEFAULT_REGION:-us-east-1}"
+export AWS_DEFAULT_REGION="${AWS_DEFAULT_REGION:-ap-south-1}"
 if [[ -z "${SOC_HARNESS_ROLE_ARN:-}" ]]; then
   # Derive the lab's read-only role from the current credentials (no account id in the repo).
   ACCOUNT_ID="$("$PY" -c 'import boto3; print(boto3.client("sts").get_caller_identity()["Account"])')" \
