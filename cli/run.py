@@ -284,6 +284,50 @@ async def _run_run_agent(args: argparse.Namespace) -> None:
         sys.exit(1)
 
 
+def _run_monitor(args: argparse.Namespace) -> None:
+    from harness.monitor.loop import MonitorConfig
+    from harness.monitor.service import ServiceOptions, run_service
+
+    cfg = MonitorConfig(agent=args.agent, interval_s=args.interval, min_level=args.min_level,
+                        dedupe_hours=args.dedupe_hours, max_per_hour=args.max_per_hour,
+                        daily_token_cap=args.daily_token_cap, max_attempts=args.max_attempts,
+                        retry_delay_s=args.retry_delay, investigate=not args.dry_run)
+    opts = ServiceOptions(config=cfg, servers_config=args.servers_config,
+                          alerts_db=args.alerts_db, ingest=not args.no_ingest,
+                          ingest_hours=args.ingest_hours, serve_tools=not args.no_serve_tools,
+                          once=args.once)
+    try:
+        summary = asyncio.run(run_service(opts))
+    except (ValueError, TimeoutError, FileNotFoundError) as exc:
+        print(f"ERROR: {exc}", file=sys.stderr)
+        sys.exit(2)
+    if summary is not None:
+        print(json.dumps(summary, indent=2, default=str))
+
+
+def _run_alerts(args: argparse.Namespace) -> None:
+    import time as _time
+
+    from harness.monitor.loop import STATE_PAUSED
+    from harness.monitor.service import alert_store
+
+    store = alert_store(args.alerts_db)
+    if args.pause or args.resume:
+        store.set_state(STATE_PAUSED, "1" if args.pause else "0")
+        print("monitor paused" if args.pause else "monitor resumed")
+        return
+    rows = store.list(args.status or "", args.limit)
+    if args.json:
+        print(json.dumps([r.summary() for r in rows], indent=2))
+        return
+    print("queue:", "  ".join(f"{k}={v}" for k, v in store.counts().items()),
+          "| paused" if store.get_state(STATE_PAUSED) == "1" else "")
+    for r in rows:
+        when = _time.strftime("%m-%d %H:%M", _time.localtime(r.created_at))
+        print(f"{when}  {r.status:<13} {r.level:<8} {(r.verdict or '-'):<9} "
+              f"{r.principal.rsplit('/', 1)[-1][:24]:<24} {r.rule_title[:60]}")
+
+
 def _run_case(args: argparse.Namespace) -> None:
     import time as _time
 
@@ -453,6 +497,40 @@ def main() -> None:
     sr.add_argument("--out", help="Write to this file instead of stdout")
     sr.add_argument("--runs-dir", help="Folder with run logs (default: data/runs/)")
 
+    mo = sub.add_parser("monitor", help="Live monitor: ingest -> detect -> alert -> investigate, "
+                                        "on a loop")
+    mo.add_argument("--once", action="store_true", help="Run one cycle, print the summary, exit")
+    mo.add_argument("--dry-run", action="store_true",
+                    help="Detect and queue alerts but do not call any agent (no LLM cost)")
+    mo.add_argument("--interval", type=float, default=300.0, help="Seconds between cycles")
+    mo.add_argument("--agent", default="soc-supervisor", help="Agent that investigates alerts")
+    mo.add_argument("--min-level", default="medium",
+                    choices=["informational", "low", "medium", "high", "critical"],
+                    help="Lowest Sigma rule level that raises an alert")
+    mo.add_argument("--dedupe-hours", type=float, default=6.0,
+                    help="Same rule + same principal inside this window = one alert")
+    mo.add_argument("--max-per-hour", type=int, default=6, help="Investigations started per hour")
+    mo.add_argument("--daily-token-cap", type=int, default=1_500_000,
+                    help="Stop investigating after this many tokens in 24 h")
+    mo.add_argument("--max-attempts", type=int, default=2, help="Tries per alert before 'failed'")
+    mo.add_argument("--retry-delay", type=float, default=120.0,
+                    help="Seconds a failed alert waits before its next try")
+    mo.add_argument("--no-ingest", action="store_true",
+                    help="Do not pull CloudTrail (use what is already in the store)")
+    mo.add_argument("--ingest-hours", type=int, default=2, help="CloudTrail lookback per pull")
+    mo.add_argument("--no-serve-tools", action="store_true",
+                    help="Do not start the tool servers (they run elsewhere)")
+    mo.add_argument("--alerts-db", help="Alert queue SQLite file (default: data/alerts.db)")
+    mo.add_argument("--servers-config", help="Path to mcp_servers.yaml")
+
+    al = sub.add_parser("alerts", help="Show the monitor's alert queue, or pause/resume it")
+    al.add_argument("--status", choices=["new", "investigating", "done", "failed"])
+    al.add_argument("--limit", type=int, default=30)
+    al.add_argument("--json", action="store_true", help="Print as JSON")
+    al.add_argument("--pause", action="store_true", help="Kill switch: stop the monitor's work")
+    al.add_argument("--resume", action="store_true", help="Lift the kill switch")
+    al.add_argument("--alerts-db", help="Alert queue SQLite file (default: data/alerts.db)")
+
     args = parser.parse_args()
 
     if args.command == "model-check":
@@ -477,6 +555,10 @@ def main() -> None:
         _run_show_run(args)
     elif args.command == "case":
         _run_case(args)
+    elif args.command == "monitor":
+        _run_monitor(args)
+    elif args.command == "alerts":
+        _run_alerts(args)
 
 
 if __name__ == "__main__":

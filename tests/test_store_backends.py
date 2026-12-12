@@ -5,20 +5,12 @@ database (CI provides one; locally: a docker postgres). Each test gets its own
 schema, dropped afterwards.
 """
 
-import os
-import uuid
-from urllib.parse import quote
-
 import pytest
 
 from harness.blackboard import Blackboard
 from harness.blackboard.store import BlackboardError, NewEntry
 from harness.db import Database, IntegrityError, _translate, database_url, is_postgres, loads
 from harness.ingest.store import EventFilter, TelemetryStore
-
-PG_URL = os.getenv("HARNESS_TEST_PG_URL", "")
-BACKENDS = ["sqlite", pytest.param("postgres", marks=pytest.mark.skipif(
-    not PG_URL, reason="HARNESS_TEST_PG_URL not set"))]
 
 ROLE = "arn:aws:iam::111122223333:role/RoleB"
 
@@ -39,23 +31,6 @@ EVENTS = [
     _ev("e3", "2026-12-02T09:00:00Z", name="AssumeRole", target=ROLE, ip="203.0.113.9"),
     _ev("e4", "2026-12-03T09:00:00Z", name="GetParameter", principal=ROLE, key="ASIAEXAMPLE"),
 ]
-
-
-@pytest.fixture(params=BACKENDS)
-def target(request, tmp_path):
-    """A fresh, empty database target for one test."""
-    if request.param == "sqlite":
-        yield str(tmp_path / "t.db")
-        return
-    import psycopg
-
-    schema = "t_" + uuid.uuid4().hex[:12]
-    with psycopg.connect(PG_URL, autocommit=True) as admin:
-        admin.execute(f"CREATE SCHEMA {schema}")
-    sep = "&" if "?" in PG_URL else "?"
-    yield f"{PG_URL}{sep}options={quote('-c search_path=' + schema)}"
-    with psycopg.connect(PG_URL, autocommit=True) as admin:
-        admin.execute(f"DROP SCHEMA {schema} CASCADE")
 
 
 @pytest.fixture

@@ -267,6 +267,18 @@ class TelemetryStore:
             ):
                 yield loads(row["doc"])
 
+    def events_after(self, ingested_after: float, limit: int = 50_000
+                     ) -> list[tuple[float, dict[str, Any]]]:
+        """Events that arrived after ``ingested_after`` (epoch seconds), oldest arrival
+        first, as (ingested_at, event). The live monitor reads with this: CloudTrail
+        delivers late, so "new" means newly ingested, not newly happened."""
+        with self._conn() as c:
+            rows = c.execute(
+                "SELECT ingested_at, doc FROM events WHERE ingested_at > ? "
+                "ORDER BY ingested_at ASC, event_id ASC LIMIT ?",
+                [float(ingested_after), max(1, int(limit))])
+        return [(float(r["ingested_at"]), loads(r["doc"])) for r in rows]
+
     def get_event(self, event_id: str) -> dict[str, Any] | None:
         with self._conn() as c:
             rows = c.execute("SELECT doc FROM events WHERE event_id=?", (event_id,))
