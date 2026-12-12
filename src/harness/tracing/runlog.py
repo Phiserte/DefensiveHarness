@@ -36,7 +36,7 @@ DEFAULT_RUNS_DIR = Path(__file__).resolve().parents[3] / "data" / "runs"
 _ECHO_KEYS = ("node", "from", "to", "why", "step", "message_count", "tool", "decision", "reason",
               "ok", "error", "model", "finish_reason", "tokens", "tool_calls", "verdict",
               "stopped_reason", "problems", "budget", "granted", "duration_ms", "waited_s",
-              "subagent", "child_run_id", "task")
+              "subagent", "child_run_id", "task", "args", "rule")
 
 # Limits for the JSONL file. Detailed runs keep everything (caps only guard against
 # runaway sizes); summary runs keep the old, smaller limits.

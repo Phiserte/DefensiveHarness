@@ -537,6 +537,15 @@ def main() -> None:
     al.add_argument("--resume", action="store_true", help="Lift the kill switch")
     al.add_argument("--alerts-db", help="Alert queue SQLite file (default: data/alerts.db)")
 
+    wa = sub.add_parser("watch", help="Live, formatted feed of the worker's activity (CloudWatch)")
+    wa.add_argument("--group", default="/ecs/soc-lab-monitor", help="CloudWatch log group")
+    wa.add_argument("--region", default=None, help="AWS region (default: AWS_DEFAULT_REGION)")
+    wa.add_argument("--since", default="10m", help="How far back to start, e.g. 30s, 10m, 2h")
+    wa.add_argument("--no-follow", action="store_true", help="Print what exists and exit")
+    wa.add_argument("--raw", action="store_true", help="Show unformatted log lines")
+    wa.add_argument("--no-color", action="store_true")
+    wa.add_argument("--grep", help="Only show lines containing this text")
+
     args = parser.parse_args()
 
     if args.command == "model-check":
@@ -565,6 +574,10 @@ def main() -> None:
         _run_monitor(args)
     elif args.command == "alerts":
         _run_alerts(args)
+    elif args.command == "watch":
+        from harness.watch import run_watch
+
+        raise SystemExit(run_watch(args))
 
 
 if __name__ == "__main__":
