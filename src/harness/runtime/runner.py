@@ -231,8 +231,13 @@ async def _run(env: RunEnv, name: str, alert: dict[str, Any], *, case_id: str,
 
     deps = LoopDeps(bus=bus, provider=provider, ctx=ctx, evidence_checker=env.evidence_checker,
                     open_questions=open_questions if defn.blackboard else None)
+    prefetched = ""
+    if defn.prefetch:
+        from harness.runtime.prefetch import format_prefetched, run_prefetch
+        prefetched = format_prefetched(await run_prefetch(bus, ctx, defn.prefetch, alert))
     first = alert_message(alert, case_id if defn.blackboard else None, board_digest,
-                          task=task, requested_by=parent.policy.agent if parent is not None else "")
+                          task=task, requested_by=parent.policy.agent if parent is not None else "",
+                          prefetched=prefetched)
     initial = {
         "messages": [{"role": "system", "content": sys_prompt},
                      {"role": "user", "content": first}],

@@ -3,7 +3,7 @@
 import json
 from pathlib import Path
 
-from harness.soc.rolechain import (
+from harness.analysis.rolechain import (
     build_chains,
     normalize_event,
     normalize_events,

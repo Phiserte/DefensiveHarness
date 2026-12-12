@@ -1,16 +1,16 @@
 """CLI entry point for the security harness.
 
-Usage:
+Typical flow (see scripts/e2e.sh, which runs all of it):
 
-  # Run a single defensive check against an in-scope target (prompts for approval)
-  python cli/run.py check --target keycloak.lab.local --tool header_audit \
-      --config '{"target_url": "https://keycloak.lab.local/"}'
+  python cli/run.py mcp-tokens          # once: bearer tokens for the tool servers
+  python cli/run.py ingest --hours 72   # CloudTrail + IAM snapshot -> data/telemetry.db
+  python cli/run.py serve-tools         # start the MCP tool servers
+  python cli/run.py run-agent soc-supervisor --alert alert.json
+  python cli/run.py case latest         # read the case blackboard
+  python cli/run.py show-run <run-id>   # read a run log step by step
 
-  # List skills discovered under src/harness/skills/
-  python cli/run.py skills
-
-The human provides target + params. The scope fence and approval gate run
-before any outward action.
+Every tool call goes through the policy gate (scope fence, approval gate,
+budgets); outward actions need human approval.
 """
 
 from __future__ import annotations
@@ -27,103 +27,6 @@ def _load_json(path_or_str: str) -> dict:
     if p.exists():
         return json.loads(p.read_text())
     return json.loads(path_or_str)
-
-
-async def _run_check(args: argparse.Namespace) -> None:
-    from harness.policy.approval import cli_approver
-    from harness.policy.scope import ScopeService, ScopeViolation
-    from harness.skills.loader import run_skill_async
-
-    params = _load_json(args.config) if args.config else {}
-    scope = ScopeService.from_toml("config/lab_targets.toml")
-
-    try:
-        scope.assert_in_scope(args.target)
-    except ScopeViolation as exc:
-        print(f"ERROR: target refused by scope fence: {exc}", file=sys.stderr)
-        sys.exit(2)
-
-    granted = await cli_approver(
-        tool=args.tool,
-        target_host=args.target,
-        summary=f"run {args.tool} against {args.target}",
-    )
-    if not granted:
-        print("[harness] Approval denied — no check ran.")
-        return
-
-    state = {"target_host": args.target, "params": params}
-    result = await run_skill_async(args.tool, state)
-    print(f"\n[harness] Check finished — tool={args.tool}")
-    print(json.dumps(result, indent=2, default=str))
-
-    if args.output:
-        Path(args.output).write_text(json.dumps(result, indent=2, default=str))
-        print(f"[harness] Results written to {args.output}")
-
-
-async def _run_soc_live(args: argparse.Namespace) -> None:
-    import os
-
-    from harness.mcp.aws_telemetry import AwsTelemetryConfig, AwsTelemetryError, load_live
-    from harness.mcp.telemetry_server import InProcessMCPClient
-    from harness.soc.live import run_live
-    from harness.soc.llm import OllamaLLM
-    from harness.soc.supervisor import build_supervisor
-
-    role_arn = args.role_arn or os.getenv("SOC_HARNESS_ROLE_ARN", "")
-    try:
-        cfg = AwsTelemetryConfig(
-            harness_role_arn=role_arn,
-            regions=[r.strip() for r in args.regions.split(",") if r.strip()],
-            lookback_hours=args.hours,
-            max_events_per_region=args.max_events,
-            external_id=os.getenv("SOC_HARNESS_EXTERNAL_ID", ""),
-        )
-        print(f"[soc-live] assuming read-only role {cfg.harness_role_arn}")
-        server, alerts = load_live(cfg)
-    except AwsTelemetryError as exc:
-        print(f"ERROR: {exc}", file=sys.stderr)
-        sys.exit(2)
-
-    print(f"[soc-live] {len(server.events)} CloudTrail events, "
-          f"{len(server.baselines)} baselines, {len(server.iam)} IAM principals, "
-          f"{len(alerts)} alerts")
-    if args.dump_dir:
-        d = Path(args.dump_dir)
-        d.mkdir(parents=True, exist_ok=True)
-        (d / "events.json").write_text(json.dumps(server.events, indent=1, default=str))
-        (d / "baselines.json").write_text(json.dumps(server.baselines, indent=1))
-        (d / "iam.json").write_text(json.dumps(server.iam, indent=1, default=str))
-        (d / "alerts.json").write_text(json.dumps(alerts, indent=1, default=str))
-        print(f"[soc-live] raw telemetry written to {d}/")
-
-    llm = None if args.llm == "none" else OllamaLLM()
-    sup = build_supervisor(llm=llm, mcp_client=InProcessMCPClient(server))
-    reports = await run_live(sup, alerts, server.events,
-                             max_alerts=args.max_alerts, cost_budget=args.cost_budget)
-
-    for r in reports:
-        a = r["alert"]
-        print(f"\n=== [{a['severity']}] {a['rule']}  {a['entity']}")
-        for st in r["stages"]:
-            line = f"  {st['stage']:<12} route={st['route']} ({st['route_source']})"
-            if st.get("triage"):
-                line += f"  triage={st['triage']['decision']} ({st['triage']['source']})"
-            if st.get("evidence"):
-                line += f"  evidence: {st['evidence']['summary']}"
-            if st.get("actor"):
-                line += f"  root_actor={st['actor']['root_actor']} depth={st['actor']['depth']}"
-            print(line)
-            for item in (st.get("evidence") or {}).get("items", []):
-                print(f"      - [{item['kind']}] {item['detail']}")
-            for an in (st.get("actor") or {}).get("anomalies", []):
-                print(f"      - [chain] {an}")
-        print(f"  outcome: {r['outcome']}")
-
-    if args.output:
-        Path(args.output).write_text(json.dumps(reports, indent=2, default=str))
-        print(f"\n[soc-live] full report written to {args.output}")
 
 
 async def _run_model_check(args: argparse.Namespace) -> None:
@@ -364,6 +267,7 @@ async def _run_run_agent(args: argparse.Namespace) -> None:
         result = await run_agent(args.name, alert, approve=args.approve,
                                  agents_dir=args.agents_dir,
                                  servers_config=args.servers_config,
+                                 models_config=args.models_config,
                                  case_id=args.case,
                                  echo=not args.quiet)
     except RunSetupError as exc:
@@ -444,7 +348,6 @@ def _run_show_run(args: argparse.Namespace) -> None:
 
 def _run_skills(_args: argparse.Namespace) -> None:
     from harness.skills.knowledge import KnowledgeCatalog
-    from harness.skills.loader import list_skills
     from harness.skills.tool_skills import discover_tool_skills
 
     print("Knowledge skills (skills/knowledge/, read by agents via load_skill):")
@@ -459,11 +362,6 @@ def _run_skills(_args: argparse.Namespace) -> None:
         served = "served" if t.read_only and t.escalation == "none" else "NOT served (outward)"
         print(f"  - {t.name} v{t.version} [{served}]: {t.description[:100]}")
 
-    legacy = list_skills()
-    print("\nLegacy check skills (src/harness/skills/, used by `check`):")
-    for n in legacy or ["(none)"]:
-        print(f"  - {n}")
-
 
 def main() -> None:
     parser = argparse.ArgumentParser(
@@ -472,28 +370,8 @@ def main() -> None:
     )
     sub = parser.add_subparsers(dest="command", required=True)
 
-    # --- check subcommand ---
-    chk = sub.add_parser("check", help="Run one defensive check against an in-scope target")
-    chk.add_argument("--target", required=True, help="Lab target host (must be in lab_targets.toml)")
-    chk.add_argument("--tool", required=True, help="Skill name to run (see `skills`)")
-    chk.add_argument("--config", help="Params as JSON string or file path")
-    chk.add_argument("--output", help="Write JSON results to this file path")
-
     # --- skills subcommand ---
     sub.add_parser("skills", help="List discovered skills")
-
-    # --- soc-live subcommand ---
-    live = sub.add_parser("soc-live", help="Run the SOC agents on real CloudTrail from the lab")
-    live.add_argument("--role-arn", help="Read-only harness role (or env SOC_HARNESS_ROLE_ARN)")
-    live.add_argument("--regions", default="us-east-1,eu-west-1")
-    live.add_argument("--hours", type=int, default=24, help="Lookback window")
-    live.add_argument("--max-events", type=int, default=500, help="Cap per region")
-    live.add_argument("--max-alerts", type=int, default=10)
-    live.add_argument("--cost-budget", type=int, default=20000, help="LLM token budget per run")
-    live.add_argument("--llm", choices=["ollama", "none"], default="ollama",
-                      help="'none' = deterministic rules only")
-    live.add_argument("--dump-dir", help="Also save the fetched telemetry here")
-    live.add_argument("--output", help="Write the full JSON report here")
 
     # --- model-check subcommand ---
     mc = sub.add_parser("model-check", help="Test one model profile with a tool-calling round trip")
@@ -555,6 +433,7 @@ def main() -> None:
     ra.add_argument("--output", help="Also write the result JSON here")
     ra.add_argument("--agents-dir", help="Folder with agent YAML files (default: agents/)")
     ra.add_argument("--servers-config", help="Path to mcp_servers.yaml")
+    ra.add_argument("--models-config", help="Path to models.yaml (default: config/models.yaml)")
     ra.add_argument("--case", help="Continue on an existing case blackboard (default: new case)")
 
     cs = sub.add_parser("case", help="Show a case blackboard: every entry, who wrote it, evidence")
@@ -575,11 +454,7 @@ def main() -> None:
 
     args = parser.parse_args()
 
-    if args.command == "check":
-        asyncio.run(_run_check(args))
-    elif args.command == "soc-live":
-        asyncio.run(_run_soc_live(args))
-    elif args.command == "model-check":
+    if args.command == "model-check":
         asyncio.run(_run_model_check(args))
     elif args.command == "ingest":
         _run_ingest(args)

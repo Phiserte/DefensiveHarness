@@ -74,6 +74,8 @@ def load_models(path: str | Path | None = None) -> ModelsConfig:
             fallbacks=tuple(f.strip() for f in fallbacks),
             temperature=float(spec.get("temperature", 0.1)),
             max_output_tokens=int(spec.get("max_output_tokens", 1500)),
+            reasoning_effort=(str(spec["reasoning_effort"]).strip() or None)
+            if spec.get("reasoning_effort") else None,
         )
     return ModelsConfig(provider=provider, settings=settings, profiles=profiles)
 

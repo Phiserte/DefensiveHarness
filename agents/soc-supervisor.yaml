@@ -58,10 +58,11 @@ output: verdict
 
 exit_checks:
   open_questions: resolve_or_acknowledge
+  dismiss_needs_agent_verdict: true     # no dismiss when every agent failed (2026-12-09 eval case-03)
 
 budgets:
   max_steps: 10
   max_tool_calls: 8
-  max_tokens: 160000         # includes everything its sub-agents use (triage 50k + investigator 70k + own turns)
+  max_tokens: 210000         # includes everything its sub-agents use (triage 50k + investigator 110k + own turns)
   max_seconds: 600
   max_output_retries: 2

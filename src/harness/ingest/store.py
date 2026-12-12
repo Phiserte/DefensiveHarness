@@ -137,7 +137,9 @@ class TelemetryStore:
     # ---- writes (ingest only) -----------------------------------------------
 
     def upsert_events(self, events: list[dict[str, Any]]) -> int:
-        """Insert events not already present. Returns how many were new."""
+        """Insert new events; refresh the stored document of ones already present
+        (CloudTrail events never change, but a newer ingest may keep more fields).
+        Returns how many were new."""
         self._require_writable()
         now = time.time()
         rows = [
@@ -151,15 +153,23 @@ class TelemetryStore:
             for e in events
             if e.get("eventId")
         ]
+        ids = list(dict.fromkeys(r[0] for r in rows))
+        existing: set[str] = set()
         with self._conn() as c:
-            before = c.total_changes
+            for i in range(0, len(ids), 500):      # stay under SQLite's variable limit
+                chunk = ids[i:i + 500]
+                existing.update(r[0] for r in c.execute(
+                    f"SELECT event_id FROM events WHERE event_id IN ({','.join('?' * len(chunk))})",
+                    chunk))
             c.executemany(
-                "INSERT OR IGNORE INTO events (event_id, event_time, event_name, event_source, "
+                "INSERT INTO events (event_id, event_time, event_name, event_source, "
                 "principal, principal_type, access_key_id, source_ip, aws_region, error_code, "
-                "read_only, doc, ingested_at, target_role) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                "read_only, doc, ingested_at, target_role) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?) "
+                "ON CONFLICT(event_id) DO UPDATE SET doc=excluded.doc, "
+                "target_role=excluded.target_role",
                 rows
             )
-            return c.total_changes - before
+        return len(set(ids) - existing)
 
     def replace_principals(self, principals: list[dict[str, Any]]) -> int:
         """Replace the IAM snapshot with a fresh one."""
@@ -207,6 +217,18 @@ class TelemetryStore:
                 [*args, limit],
             ).fetchall()
         return [json.loads(r["doc"]) for r in rows], int(total)
+
+    def iter_events(self, f: EventFilter, max_events: int = 200_000) -> Iterator[dict[str, Any]]:
+        """Matching events, oldest first, streamed (for detection runs over a window).
+        Stops after ``max_events`` so one call can't read an unbounded store."""
+        where, args = _where(f, self._target_role_expr)
+        with self._conn() as c:
+            cur = c.execute(
+                f"SELECT doc FROM events {where} ORDER BY event_time ASC LIMIT ?",
+                [*args, max(1, int(max_events))],
+            )
+            for row in cur:
+                yield json.loads(row["doc"])
 
     def get_event(self, event_id: str) -> dict[str, Any] | None:
         with self._conn() as c:

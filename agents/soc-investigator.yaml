@@ -43,6 +43,8 @@ tools:
     - get_baseline
     - compare_to_baseline
     - trust_policy_audit
+    - run_detections
+    - list_rules
 
 blackboard:
   read: true
@@ -61,6 +63,7 @@ output: verdict
 budgets:
   max_steps: 15
   max_tool_calls: 12
-  max_tokens: 70000          # turns run 5-8k tokens; 40k allowed ~4 turns (2026-12-05 run)
+  max_tokens: 110000         # turns re-send the whole chat: 8 turns = ~65k, and the guard stops ~25% early.
+                             # 70k cut case-02 short (2026-12-09); 40k allowed ~4 turns (2026-12-05)
   max_seconds: 180
   max_output_retries: 2

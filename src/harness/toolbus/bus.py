@@ -18,22 +18,36 @@ Rules:
 - ``call()`` never raises for tool problems: denials, approval refusals,
   server errors and timeouts come back as error envelopes the agent can read.
 - Every attempt and its gate decision is written to the run log.
+- Read-only MCP results are cached per case (agents on the same case share them), so a
+  second agent asking for what the first already fetched costs nothing. The gate runs
+  first, so the cache never lends one agent a tool it may not call. Errors, built-ins
+  (blackboard, skills, agent calls) and anything that needs approval are never cached.
+- MCP results pass through the content guard (``config/guard.yaml``) before an
+  agent sees them: flagged text is wrapped as untrusted and reported as an
+  ``injection_attempt`` finding, never dropped.
 """
 
 from __future__ import annotations
 
 import asyncio
+import copy
+import json
 import time
 from pathlib import Path
 from typing import Any
 
 from harness.blackboard.store import Blackboard
+from harness.guard import ContentGuard, GuardSettings, apply_guard_async, load_guard
+from harness.guard.noop import NoopGuard
 from harness.mcp_servers.common import load_servers_config
 from harness.policy.gate import AgentToolPolicy, Decision, PolicyGate, RunContext
 from harness.skills.knowledge import KnowledgeCatalog
 from harness.toolbus.builtins import BuiltinHandler, builtin_tools
 from harness.toolbus.envelope import ToolInfo, error_result, normalize_result
 from harness.toolbus.mcp_http import McpHttpClient, McpServerError
+
+# Short on purpose: a tool called with an empty ``as_of`` means "now", and a case lasts minutes.
+DEFAULT_CACHE_TTL_S = 300.0
 
 
 class ToolBusError(Exception):
@@ -43,9 +57,20 @@ class ToolBusError(Exception):
 class ToolBus:
     def __init__(self, clients: dict[str, McpHttpClient], gate: PolicyGate | None = None,
                  knowledge: KnowledgeCatalog | None = None,
-                 blackboard: Blackboard | None = None) -> None:
+                 blackboard: Blackboard | None = None,
+                 guard: ContentGuard | None = None,
+                 guard_settings: GuardSettings | None = None,
+                 cache_ttl_s: float = DEFAULT_CACHE_TTL_S) -> None:
         self._clients = clients
+        self._cache_ttl_s = cache_ttl_s            # 0 turns the result cache off
+        self._cache: dict[tuple[str, str, str], tuple[float, dict[str, Any]]] = {}
+        self._cache_hits = 0
+        self._cache_misses = 0
         self._gate = gate or PolicyGate()
+        # Scans attacker-controllable text in MCP results before agents see it.
+        # Default: the no-op guard (nothing changes). See config/guard.yaml.
+        self._guard: ContentGuard = guard or NoopGuard()
+        self._guard_settings = guard_settings or GuardSettings()
         self._builtins: dict[str, tuple[ToolInfo, BuiltinHandler]] = builtin_tools(
             knowledge, blackboard)
         self._catalog: dict[str, ToolInfo] = {name: info for name, (info, _) in self._builtins.items()}
@@ -54,10 +79,31 @@ class ToolBus:
     def from_config(cls, servers_config: str | Path | None = None,
                     gate: PolicyGate | None = None,
                     knowledge: KnowledgeCatalog | None = None,
-                    blackboard: Blackboard | None = None) -> "ToolBus":
+                    blackboard: Blackboard | None = None,
+                    guard_config: str | Path | None = None) -> "ToolBus":
         cfg = load_servers_config(servers_config)
         clients = {name: McpHttpClient(entry) for name, entry in cfg.servers.items()}
-        return cls(clients, gate=gate, knowledge=knowledge, blackboard=blackboard)
+        guard, guard_settings = load_guard(guard_config)      # raises GuardError if misconfigured
+        return cls(clients, gate=gate, knowledge=knowledge, blackboard=blackboard,
+                   guard=guard, guard_settings=guard_settings)
+
+    @property
+    def guard_name(self) -> str:
+        return self._guard.name
+
+    def cache_stats(self) -> dict[str, int]:
+        return {"hits": self._cache_hits, "misses": self._cache_misses, "entries": len(self._cache)}
+
+    def _cache_key(self, tool: ToolInfo, args: dict[str, Any],
+                   ctx: RunContext) -> tuple[str, str, str] | None:
+        """Key for a cacheable call, else None. Only read-only, non-outward MCP tools on a case."""
+        if (self._cache_ttl_s <= 0 or not ctx.case_id or tool.kind == "builtin"
+                or not tool.read_only or tool.needs_approval):
+            return None
+        try:
+            return (ctx.case_id, tool.name, json.dumps(args, sort_keys=True, default=str))
+        except (TypeError, ValueError):
+            return None
 
     def add_builtins(self, tools: dict[str, tuple[ToolInfo, BuiltinHandler]]) -> None:
         """Register more built-ins (e.g. agents as tools). Names must stay unique."""
@@ -145,10 +191,21 @@ class ToolBus:
         assert tool is not None
         ctx.runlog.write("tool_call", **log)
         started = time.monotonic()
-        result = await self._dispatch(tool, args, ctx)
+        key = self._cache_key(tool, args, ctx)
+        entry = self._cache.get(key) if key else None
+        cache_hit = bool(entry and time.monotonic() - entry[0] <= self._cache_ttl_s)
+        if cache_hit:
+            self._cache_hits += 1
+            result = copy.deepcopy(entry[1])                   # callers must not alter the cache
+        else:
+            if key:
+                self._cache_misses += 1
+            result = await self._dispatch(tool, args, ctx)
+            if key and result.get("ok"):                       # never cache a failure
+                self._cache[key] = (time.monotonic(), copy.deepcopy(result))
         extra = {"result": result} if ctx.runlog.detail else {}
         ctx.runlog.write("tool_result", agent=ctx.policy.agent, tool=name, attempt=ctx.tool_calls,
-                         ok=result.get("ok"), error=result.get("error"),
+                         cache_hit=cache_hit, ok=result.get("ok"), error=result.get("error"),
                          findings=len(result.get("findings") or []),
                          truncated=result.get("truncated"), source=result.get("source"),
                          duration_ms=int((time.monotonic() - started) * 1000), **extra)
@@ -169,4 +226,7 @@ class ToolBus:
             raw = await client.call_tool(tool.name, args)
         except McpServerError as exc:
             return error_result(str(exc), tool.source)
-        return normalize_result(raw, tool.source)
+        # Server data can carry attacker-written text: run the guard on it.
+        # Built-in results (skills, blackboard) come from the harness itself.
+        return await apply_guard_async(normalize_result(raw, tool.source),
+                                       self._guard, self._guard_settings)

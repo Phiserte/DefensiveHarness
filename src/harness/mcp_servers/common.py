@@ -83,6 +83,8 @@ def sanitize(obj: Any, max_str: int = 512, max_items: int = 200, _depth: int = 0
         for i, (k, v) in enumerate(obj.items()):
             if i >= max_items:
                 out["…"] = f"(truncated: {len(obj) - max_items} more keys)"
+   
+   
                 break
             out[str(k)[:128]] = sanitize(v, max_str, max_items, _depth + 1, max_depth)
         return out

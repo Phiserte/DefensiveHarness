@@ -4,7 +4,7 @@ Events written:
 - ``run_start``: agent, model profile, alert, visible tools, skills, budgets, system prompt
 - ``llm_request``: step, the EXACT messages sent to the model (full context), and the
   tool definitions offered (full the first time, then only their hash if unchanged)
-- ``llm_response``: model that answered, provider response id, finish reason (normalized
+- ``llm_response``: duration_ms (whole call) and waited_s (retry sleeps), model that answered, provider response id, finish reason (normalized
   and raw), tokens, cost, reasoning text (if the model returns it), requested tool calls
   (parsed and raw arguments), reply text
 - ``node`` / ``route``: every graph node entered (with step, budgets used so far) and
@@ -35,7 +35,7 @@ DEFAULT_RUNS_DIR = Path(__file__).resolve().parents[3] / "data" / "runs"
 
 _ECHO_KEYS = ("node", "from", "to", "why", "step", "message_count", "tool", "decision", "reason",
               "ok", "error", "model", "finish_reason", "tokens", "tool_calls", "verdict",
-              "stopped_reason", "problems", "budget", "granted", "duration_ms",
+              "stopped_reason", "problems", "budget", "granted", "duration_ms", "waited_s",
               "subagent", "child_run_id", "task")
 
 # Limits for the JSONL file. Detailed runs keep everything (caps only guard against

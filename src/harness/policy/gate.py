@@ -143,6 +143,7 @@ class RunContext:
     child_tokens: int = 0            # tokens spent by sub-agents during the current tools node
     subagent_calls: dict[str, int] = field(default_factory=dict)
     subagent_runs: list[str] = field(default_factory=list)   # run ids of sub-agents started
+    subagent_verdicts: list[str] = field(default_factory=list)  # verdicts sub-agents returned
     subagent_started: list[float] = field(default_factory=list)  # time.time() of each start
 
     def elapsed(self) -> float:

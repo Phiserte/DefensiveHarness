@@ -160,9 +160,13 @@ def normalize_cloudtrail(item: dict[str, Any]) -> dict[str, Any] | None:
         "errorCode": str(raw.get("errorCode") or ""),
         "errorMessage": str(raw.get("errorMessage") or "")[:300],
         "readOnly": bool(raw.get("readOnly", False)),
+        # eventType / additionalEventData are used by Sigma rules (e.g. root usage
+        # excludes AwsServiceEvent; console login checks MFAUsed).
+        "eventType": str(raw.get("eventType") or ""),
         "userIdentity": strip_secrets(ui),
         "requestParameters": strip_secrets(raw.get("requestParameters") or {}),
         "responseElements": strip_secrets(raw.get("responseElements") or {}),
+        "additionalEventData": strip_secrets(raw.get("additionalEventData") or {}),
     }
 
 

@@ -70,9 +70,15 @@ class ExitChecksSpec(BaseModel):
                       resolve_or_acknowledge  every open question on the board must be
                                               answered (bb_write answers=) or listed in
                                               the answer's open_questions with a reason
+      dismiss_needs_agent_verdict: a "dismiss" must rest on at least one sub-agent that
+                                   returned a verdict. If every agent it asked failed
+                                   (error, rate limit), a dismiss is rejected; when the
+                                   run cannot retry any more it is downgraded to
+                                   "escalate" at low confidence (fail safe).
     """
     model_config = ConfigDict(extra="forbid")
     open_questions: Literal["off", "warn", "resolve_or_acknowledge"] = "off"
+    dismiss_needs_agent_verdict: bool = False
 
 
 class BudgetSpec(BaseModel):
@@ -82,6 +88,20 @@ class BudgetSpec(BaseModel):
     max_tokens: int = Field(40000, ge=1000, le=2_000_000)
     max_seconds: float = Field(180, ge=5, le=3600)
     max_output_retries: int = Field(2, ge=0, le=5)        # re-prompts for an invalid final answer
+
+
+class PrefetchSpec(BaseModel):
+    """A read-only lookup the harness runs BEFORE the first model turn.
+
+    Its result is placed in the first message, so the model doesn't spend turns
+    choosing calls that never change. ``args`` values may use ``{alert.<field>}``
+    (a field of the alert) or ``{alert_time}``; if a referenced field is missing
+    the lookup is skipped. The call goes through the normal tool bus (policy gate
+    and run log) but does not count against ``max_tool_calls``.
+    """
+    model_config = ConfigDict(extra="forbid")
+    tool: str = Field(min_length=1)
+    args: dict[str, str] = Field(default_factory=dict)
 
 
 class AgentDefinition(BaseModel):
@@ -100,6 +120,7 @@ class AgentDefinition(BaseModel):
     blackboard: BlackboardSpec | None = None
     budgets: BudgetSpec = Field(default_factory=BudgetSpec)
     exit_checks: ExitChecksSpec = Field(default_factory=ExitChecksSpec)
+    prefetch: list[PrefetchSpec] = Field(default_factory=list)
 
     source_path: str = Field("", exclude=True)
 
@@ -116,6 +137,10 @@ class AgentDefinition(BaseModel):
             raise ValueError("graph is only allowed with runtime: custom")
         if self.exit_checks.open_questions != "off" and not (self.blackboard and self.blackboard.read):
             raise ValueError("exit_checks.open_questions needs blackboard: {read: true}")
+        if not self.tools.allow_tags:
+            not_allowed = [p.tool for p in self.prefetch if p.tool not in self.tools.allow]
+            if not_allowed:
+                raise ValueError(f"prefetch tools must also be in tools.allow: {not_allowed}")
         return self
 
     def tool_policy(self) -> AgentToolPolicy:

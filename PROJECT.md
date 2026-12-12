@@ -152,7 +152,17 @@ JSON list, are parsed too.
 - **Role search.** Searching events for a role also finds who assumed it (new
   `target_role` column). Baselines still count only what the entity itself did.
 
-### 9. Keeping the public repo clean
+### 9. Two generations of code side by side
+**Symptom.** The repo had both `mcp/` (an in-process imitation of MCP used by
+the first, hand-coded agents) and `mcp_servers/` (real MCP servers over HTTP),
+plus an unused Phase 0 graph. It was confusing to read, and one old test
+kept failing.
+**Fix (phase 9).** The first-generation agents, the fake MCP layer, the old
+check-skill loader and the unused graph were removed (about 3,300 lines). The
+one piece still in use, the role-chain tracer, moved to `analysis/rolechain.py`.
+The scope fence and approval gate were kept, as required. All tests pass.
+
+### 10. Keeping the public repo clean
 The repository is public. Ingested telemetry, run logs and the blackboard live
 in git-ignored `data/`. API keys live outside the repo. The e2e script derives
 the lab account id from the current AWS credentials instead of hard-coding it.
@@ -180,5 +190,3 @@ about 96k tokens. 120 tests pass.
 - **The `case` command doesn't show the `blocking` flag yet.**
 - **Prompt caching** isn't tracked yet. It would cut cost substantially on paid
   models.
-- **One legacy test** (`tests/test_supervisor.py::TestBudgets`) fails. It covers
-  old code scheduled for removal.

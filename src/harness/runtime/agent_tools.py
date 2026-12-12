@@ -130,6 +130,8 @@ def _make_handler(agent: str, spawn: Spawn) -> Handler:
                          verdict=result.verdict, stopped_reason=result.stopped_reason,
                          tokens=result.tokens, tool_calls=result.tool_calls,
                          error=result.error)
+        if result.verdict is not None:
+            ctx.subagent_verdicts.append(result.verdict)
         if result.verdict is None:
             return error_envelope(
                 f"{agent} ended without a verdict (stopped: {result.stopped_reason}; "

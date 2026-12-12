@@ -113,6 +113,7 @@ class Usage:
     prompt_tokens: int = 0
     completion_tokens: int = 0
     cost: float | None = None          # provider-reported cost, if any
+    cached_tokens: int = 0             # prompt tokens served from the provider's prefix cache
 
     @property
     def total_tokens(self) -> int:
@@ -129,6 +130,7 @@ class ChatResult:
     model: str                         # the model that actually answered
     usage: Usage = field(default_factory=Usage)
     attempts: int = 1                  # HTTP attempts it took (retries included)
+    waited_s: float = 0.0              # time spent sleeping between retries (backoff / retry-after)
     raw_finish_reason: str | None = None
     reasoning: str | None = None       # model's reasoning/thinking text, if the provider returns it
     response_id: str | None = None     # provider's id for this generation (for lookups/billing)

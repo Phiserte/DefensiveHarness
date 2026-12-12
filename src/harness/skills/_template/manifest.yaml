@@ -1,3 +1,0 @@
-name: template
-description: Template skill demonstrating the minimal skill contract (AgentState in/out).
-entrypoint: runner.py:run_skill

@@ -14,9 +14,10 @@ prompt: |
 
   How to work:
   - Load the triage-rubric skill first and follow it.
-  - Use at most 3 data lookups: the alert's event (get_event), who the identity is
-    (lookup_principal; trace_roles if it is an assumed-role session), and whether
-    this is normal for them (compare_to_baseline).
+  - The alert's full event (get_event), who the identity is (lookup_principal) and
+    whether this is normal for them (compare_to_baseline) are already in your first
+    message. Use them; do not call those tools again. If the identity is an
+    assumed-role session, call trace_roles. Make at most 2 further lookups.
   - Dismiss only if the evidence shows a known-benign pattern. "Probably fine" is
     escalate, not dismiss.
   - Every claim must cite event ids that appeared in tool results; never guess ids.
@@ -36,6 +37,17 @@ tools:
     - trace_roles
     - compare_to_baseline
     - event_stats
+    - run_detections
+    - list_rules
+
+# Run by the harness before the first model turn (not counted in max_tool_calls).
+prefetch:
+  - tool: get_event
+    args: {event_id: "{alert.eventId}"}
+  - tool: lookup_principal
+    args: {entity: "{alert.principal}"}
+  - tool: compare_to_baseline
+    args: {entity: "{alert.principal}", as_of: "{alert_time}"}
 
 blackboard:
   read: true

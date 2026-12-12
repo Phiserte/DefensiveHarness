@@ -6,8 +6,7 @@ control-validation agents, and detection checks for authorized defensive
 hardening, configuration review, and security-control verification workflows.
 
 The harness confirms that defenses hold (lockout fires, security headers are
-present, TLS is sound, detections trigger) rather than attacking targets.
-
+present, TLS is sound, detections trigger) rather than attacking target
 ## Engineering Standards
 - All code in this repository is strictly for authorized defensive security
   work: control validation, posture auditing, and detection engineering.

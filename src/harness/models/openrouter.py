@@ -57,7 +57,7 @@ _RETRY_ERROR_TYPES = {
     "provider_overloaded",
     "timeout",
 }
-_MAX_ERROR_TEXT = 300
+_MAX_ERROR_TEXT = 1500       # long enough to keep a quota error's metric name and retry-after
 
 
 # --------------------------------------------------------------------------- #
@@ -106,6 +106,9 @@ class ModelProfile:
     fallbacks: tuple[str, ...] = field(default_factory=tuple)
     temperature: float = 0.1
     max_output_tokens: int = 1500
+    # Optional OpenAI-style reasoning control ("none", "low", ...). Sent only when set,
+    # e.g. "none" turns off Qwen3 thinking on Ollama. Default: provider's own behaviour.
+    reasoning_effort: str | None = None
 
     @property
     def all_models(self) -> list[str]:
@@ -194,6 +197,7 @@ class OpenRouterProvider:
         client = self._get_client()
 
         attempt = 0
+        waited = 0.0
         while True:
             attempt += 1
             try:
@@ -211,7 +215,9 @@ class OpenRouterProvider:
                 if resp.status_code == 200 and isinstance(data, dict):
                     in_body = _error_in_body(data)
                     if in_body is None:
-                        return self._parse(data, attempt)
+                        result = self._parse(data, attempt)
+                        result.waited_s = round(waited, 3)
+                        return result
                     err = in_body
                 else:
                     err = _error_from_status(resp.status_code, data)
@@ -219,10 +225,13 @@ class OpenRouterProvider:
 
             if not err.retryable or attempt > self._settings.max_retries:
                 if isinstance(err, ProviderError) and err.retryable and err.status == 429:
-                    raise RateLimited(
+                    limited = RateLimited(
                         f"rate limited after {attempt} attempt(s): {err}",
                         status=429, error_type=err.error_type,
                     )
+                    limited.waited_s = round(waited, 3)
+                    raise limited
+                err.waited_s = round(waited, 3)
                 raise err
 
             delay = self._backoff(attempt, wait)
@@ -231,6 +240,7 @@ class OpenRouterProvider:
                 self._profile.name, err, attempt, self._settings.max_retries + 1, delay,
             )
             await asyncio.sleep(delay)
+            waited += delay
 
     # ---- request building ---------------------------------------------------
 
@@ -270,6 +280,8 @@ class OpenRouterProvider:
             "max_tokens": int(overrides.get("max_output_tokens", self._profile.max_output_tokens)),
             "stream": False,
         }
+        if self._profile.reasoning_effort:
+            body["reasoning_effort"] = self._profile.reasoning_effort
         if self._profile.fallbacks:
             body["models"] = self._profile.all_models
         if tools:
@@ -303,10 +315,12 @@ class OpenRouterProvider:
             finish = "tool_calls"  # some providers report "stop" alongside tool calls
 
         usage_raw = data.get("usage") if isinstance(data.get("usage"), dict) else {}
+        details = usage_raw.get("prompt_tokens_details")
         usage = Usage(
             prompt_tokens=_as_int(usage_raw.get("prompt_tokens")),
             completion_tokens=_as_int(usage_raw.get("completion_tokens")),
             cost=_as_float(usage_raw.get("cost")),
+            cached_tokens=_as_int(details.get("cached_tokens")) if isinstance(details, dict) else 0,
         )
         return ChatResult(
             text=text,

@@ -39,6 +39,13 @@ servers:
     timeout_s: 30
     factory: harness.mcp_servers.skills_server:build
 
+  detection:                           # Sigma rules from detections/ over the store
+    url: http://127.0.0.1:8705/mcp
+    token_env: MCP_DETECTION_TOKEN
+    tags: [read-only, detection]
+    timeout_s: 60                      # scans up to 50k events per call
+    factory: harness.mcp_servers.detection_server:build
+
   # Example: an ML model served elsewhere (no factory; harness only connects to it)
   # ml-anomaly:
   #   url: http://127.0.0.1:8710/mcp

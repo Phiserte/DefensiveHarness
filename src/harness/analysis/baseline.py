@@ -4,8 +4,8 @@ Pure functions over lists of normalized events, so they can be unit-tested,
 served by the analytics MCP server, and later replaced or complemented by an
 ML model exposing the same tool contract.
 
-Ported from the old ``InvestigatorAgent._compare_to_baseline`` and
-``aws_telemetry.build_baselines``; the history/recent split is now an input.
+Originally ported from the first-generation investigator (removed in phase 9);
+the history/recent split is an input.
 """
 
 from __future__ import annotations

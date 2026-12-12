@@ -6,7 +6,7 @@ Tools:
   get_baseline         a principal's normal activity over a history window
   compare_to_baseline  recent activity vs baseline -> deviation findings
 
-These are rules today (``soc/rolechain.py``, ``analysis/baseline.py``). An ML
+These are rules today (``analysis/rolechain.py``, ``analysis/baseline.py``). An ML
 server can offer the same or extra tools with the same result envelope, and
 agents won't need changing. Reads the local store only.
 """
@@ -30,7 +30,7 @@ from harness.mcp_servers.common import (
     to_iso,
     utcnow,
 )
-from harness.soc.rolechain import trace_actor
+from harness.analysis.rolechain import trace_actor
 
 SOURCE_TRACE = "rules:rolechain-v1"
 SOURCE_BASELINE = "rules:baseline-v1"

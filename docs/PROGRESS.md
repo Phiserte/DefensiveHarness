@@ -94,12 +94,16 @@ A harness that hosts many agents (not one hardcoded agent):
   baselines, open-question exit check, `answer_questions` right, `blocking`
   questions, per-entry blackboard writes, Gemini provider support.
 
+### Phase 9 — Legacy code retired (2026-12-06)
+- Removed `mcp/`, `soc/` agents, `agents/llm_advisor.py`, `tools/registry.yaml`,
+  `graph/`, `state/`, `memory/`, `skills/loader.py`, `policy/manifest_policy.py`,
+  CLI `check` and `soc-live`, and their tests
+- `soc/rolechain.py` → `analysis/rolechain.py` (with `RoleHop`, `ActorIdentity`)
+
 ## Not done yet
 
-- Phase 7 evals · 8 injection defence · 9 retire old code
+- Phase 7 evals · 8 injection defence
 - Citeable ids for IAM evidence; deeper investigations (see PROJECT.md open issues)
-- Known failing test (old code, fixed in phase 9):
-  `tests/test_supervisor.py::TestBudgets::test_cost_budget_forces_rules_routing`
 
 ## AWS cloud lab (`cloud-lab/`)
 
@@ -123,10 +127,3 @@ A harness that hosts many agents (not one hardcoded agent):
    `run-agent soc-investigator --alert '{"rule":"ssm-secret-read","entity":"soc-lab-RoleB"}'`
 6. Read the run log, fix issues
 7. Then: more agents (triage, supervisor) and evals
-
-## Legacy code to retire (phase 9)
-
-`soc/supervisor.py`, `soc/triage.py`, `soc/investigator.py`, `soc/live.py`, `soc/llm.py`,
-`mcp/telemetry_server.py`, `mcp/aws_telemetry.py`, `agents/llm_advisor.py`,
-`tools/registry.yaml`, `mcp/registry.py`, `graph/builder.py`, `skills/loader.py`.
-`soc/rolechain.py` stays (used by the analytics server).

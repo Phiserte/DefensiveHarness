@@ -69,6 +69,11 @@ class LoopDeps:
 # --------------------------------------------------------------------------- #
 
 
+def _ms(t0: float) -> int:
+    """Milliseconds since ``t0`` (a ``time.perf_counter()`` reading)."""
+    return int((time.perf_counter() - t0) * 1000)
+
+
 def msg_to_dict(m: ChatMessage) -> dict[str, Any]:
     d: dict[str, Any] = {"role": m.role, "content": m.content}
     if m.tool_calls:
@@ -151,14 +156,17 @@ def build_agent_graph(defn: AgentDefinition, deps: LoopDeps) -> StateGraph:
             req["tools"] = spec_dicts          # full definitions once; hash identifies them after
             specs_logged = True
         log.write("llm_request", **req)
+        t0 = time.perf_counter()
         try:
             res = await deps.provider.chat(messages, tools=specs or None, tool_choice=tool_choice)
         except RateLimited as exc:
-            log.write("run_error", step=step, stopped_reason="rate_limited", error=str(exc))
-            return {"stopped_reason": "rate_limited", "error": str(exc)[:500], "steps": step}, None
+            log.write("run_error", step=step, stopped_reason="rate_limited", error=str(exc),
+                      duration_ms=_ms(t0), waited_s=getattr(exc, "waited_s", 0.0))
+            return {"stopped_reason": "rate_limited", "error": str(exc)[:1500], "steps": step}, None
         except ProviderError as exc:
             log.write("run_error", step=step, stopped_reason="error",
-                      error=f"{type(exc).__name__}: {exc}")
+                      error=f"{type(exc).__name__}: {exc}", duration_ms=_ms(t0),
+                      waited_s=getattr(exc, "waited_s", 0.0))
             return {"stopped_reason": "error", "error": f"{type(exc).__name__}: {str(exc)[:400]}",
                     "steps": step}, None
 
@@ -167,9 +175,10 @@ def build_agent_graph(defn: AgentDefinition, deps: LoopDeps) -> StateGraph:
         log.write("llm_response", step=step, kind=kind, model=res.model,
                   response_id=res.response_id,
                   finish_reason=res.finish_reason, raw_finish_reason=res.raw_finish_reason,
-                  attempts=res.attempts,
+                  attempts=res.attempts, duration_ms=_ms(t0), waited_s=res.waited_s,
                   tokens={"prompt": res.usage.prompt_tokens,
-                          "completion": res.usage.completion_tokens, "run_total": tokens},
+                          "completion": res.usage.completion_tokens,
+                          "cached": res.usage.cached_tokens, "run_total": tokens},
                   cost=res.usage.cost,
                   reasoning=res.reasoning,
                   tool_calls=[{"id": c.id, "name": c.name, "arguments": c.arguments,
@@ -273,6 +282,22 @@ def build_agent_graph(defn: AgentDefinition, deps: LoopDeps) -> StateGraph:
                     problems.append(f"these evidence_ids do not exist in the event store: {missing[:20]}")
 
         forced = state.get("forced_stop")
+        guard = None
+        if (payload is not None and defn.exit_checks.dismiss_needs_agent_verdict
+                and payload.verdict == "dismiss" and not deps.ctx.subagent_verdicts):
+            if not forced and state.get("retries", 0) < b.max_output_retries:
+                guard = "rejected"
+                problems.append(
+                    "a dismiss needs at least one agent verdict, and none of the agents you "
+                    "asked returned one (they failed or were not asked). Ask an agent again, "
+                    "or answer escalate with low confidence and say what was not checked.")
+            else:           # no retry left: fail safe instead of accepting an unbacked dismiss
+                guard = "downgraded"
+                note = ("[guard] Downgraded from dismiss: no agent returned a verdict, so the "
+                        "alert was not investigated. ")
+                payload = payload.model_copy(update={
+                    "verdict": "escalate", "confidence": min(payload.confidence, 0.3),
+                    "summary": (note + payload.summary)[:4000]})
         unhandled = _unhandled_questions(payload)
         if unhandled:
             listing = "; ".join(f"{q['ref']} [{q['why']}] \"{q['content'][:160]}\""
@@ -285,7 +310,7 @@ def build_agent_graph(defn: AgentDefinition, deps: LoopDeps) -> StateGraph:
                     "task). Only after an agent has tried may a question be listed in "
                     "open_questions with why_unresolved and lower confidence.")
         log.write("validation", step=state.get("steps", 0), ok=not problems, problems=problems,
-                  evidence_checked=checked,
+                  evidence_checked=checked, dismiss_guard=guard,
                   open_questions_unhandled=[q["ref"] for q in unhandled] or None,
                   verdict=payload.verdict if payload else None)
 
