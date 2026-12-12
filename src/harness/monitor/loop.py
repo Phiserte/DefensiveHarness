@@ -16,6 +16,7 @@ Every event is one JSON line on stdout (CloudWatch-friendly).
 from __future__ import annotations
 
 import asyncio
+import functools
 import json
 import os
 import time
@@ -48,6 +49,7 @@ class MonitorConfig:
     stale_after_s: float = 1800.0          # an 'investigating' alert older than this is requeued
     iam_every_s: float = 3600.0
     investigate: bool = True               # False = detect and queue only (dry run)
+    verbose: bool = False                  # stream every agent step (tool calls, tokens) to the log
 
 
 def _log(event: str, **kw: Any) -> None:
@@ -63,7 +65,8 @@ class Monitor:
         self.alerts = alerts
         self.detector = detector
         self.cfg = config or MonitorConfig()
-        self._run_agent = run_agent or _default_run_agent
+        self._run_agent = run_agent or functools.partial(_default_run_agent,
+                                                         echo=self.cfg.verbose)
         self._ingest = ingest
         self.stop = asyncio.Event()
 
@@ -121,10 +124,14 @@ class Monitor:
             last = rows[-1][0]
             rows = [r for r in rows if r[0] < last]
         found = self.detector.alerts_for([ev for _, ev in rows])
-        added = sum(1 for a in found if self.alerts.add(a))
+        added = 0
+        for a in found:
+            if self.alerts.add(a):
+                added += 1
+                _log("alert_queued", fingerprint=a.fingerprint, rule=a.rule_title, level=a.level,
+                     principal=a.principal, matches=a.alert.get("match_count"),
+                     event_time=a.event_time)
         self.alerts.set_state(STATE_CURSOR, repr(rows[-1][0]))
-        if added:
-            _log("alerts_queued", count=added)
         return {"scanned": len(rows), "alerts_new": added, "alerts_seen": len(found) - added}
 
     # ---- investigations -------------------------------------------------------
@@ -176,7 +183,10 @@ class Monitor:
         self.alerts.finish(alert.fingerprint, verdict=res.verdict, confidence=res.confidence,
                            case_id=res.case_id, run_id=res.run_id, tokens=res.tokens)
         _log("investigated", fingerprint=alert.fingerprint, verdict=res.verdict,
-             confidence=res.confidence, tokens=res.tokens, case_id=res.case_id)
+             confidence=res.confidence, tokens=res.tokens, case_id=res.case_id,
+             summary=str(getattr(res, "summary", "") or "")[:1500],
+             findings=[{"detail": str(f.detail)[:300], "confidence": f.confidence}
+                       for f in (getattr(res, "findings", None) or [])[:5]])
         return {"fingerprint": alert.fingerprint, "status": "done", "verdict": res.verdict}
 
     # ---- forever --------------------------------------------------------------
@@ -197,7 +207,7 @@ class Monitor:
         _log("monitor_stopped")
 
 
-async def _default_run_agent(agent: str, alert: dict[str, Any]) -> Any:
+async def _default_run_agent(agent: str, alert: dict[str, Any], echo: bool = False) -> Any:
     from harness.runtime.runner import run_agent
 
-    return await run_agent(agent, alert, echo=False)
+    return await run_agent(agent, alert, echo=echo)

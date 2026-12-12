@@ -353,3 +353,54 @@ def test_run_forever_stops_on_signal(tmp_path, alerts, rules_dir):
 
     asyncio.run(go())
     store.close()
+
+
+def test_the_log_carries_the_alert_and_the_verdict_text(tmp_path, alerts, rules_dir, capsys):
+    import json as _json
+
+    class Run(FakeRun):
+        async def __call__(self, agent, alert):
+            res = await super().__call__(agent, alert)
+            res.summary = "Alice created a user from a new IP."
+            res.findings = [SimpleNamespace(detail="CreateUser by alice", confidence=0.8)]
+            return res
+
+    mon, store = _monitor(tmp_path, alerts, rules_dir, run=Run())
+    store.upsert_events([_ev("e1")])
+    asyncio.run(mon.cycle())
+    lines = [_json.loads(x) for x in capsys.readouterr().out.splitlines() if x.startswith("{")]
+    queued = next(x for x in lines if x["event"] == "alert_queued")
+    assert queued["rule"] == "Test IAM user created" and queued["principal"] == ALICE
+    assert queued["level"] == "high" and queued["matches"] == 1
+    done = next(x for x in lines if x["event"] == "investigated")
+    assert done["verdict"] == "escalate" and "new IP" in done["summary"]
+    assert done["findings"] == [{"detail": "CreateUser by alice", "confidence": 0.8}]
+    store.close()
+
+
+def test_verbose_flag_turns_on_the_agent_step_echo(tmp_path, alerts, rules_dir, monkeypatch):
+    seen = {}
+
+    async def fake_default(agent, alert, echo=False):
+        seen["echo"] = echo
+        return SimpleNamespace(verdict="dismiss", confidence=0.5, case_id="c", run_id="r",
+                               tokens=1, stopped_reason="done", error=None)
+
+    monkeypatch.setattr("harness.monitor.loop._default_run_agent", fake_default)
+    store = TelemetryStore(tmp_path / "e.db", read_only=False)
+    det = Detector(SigmaEngine.from_dirs([rules_dir]), min_level="medium")
+    mon = Monitor(store=store, alerts=alerts, detector=det,
+                  config=MonitorConfig(verbose=True))
+    store.upsert_events([_ev("e1")])
+    asyncio.run(mon.cycle())
+    assert seen == {"echo": True}
+    store.close()
+
+
+def test_ignored_principals_never_raise_alerts(rules_dir):
+    own = "arn:aws:sts::1:assumed-role/monitor-task/abc123"
+    det = Detector(SigmaEngine.from_dirs([rules_dir]), min_level="medium",
+                   ignore_principals=["assumed-role/monitor-task/"])
+    found = det.alerts_for([_ev("e1", who=own), _ev("e2", who=ALICE)])
+    assert [a.principal for a in found] == [ALICE]
+    assert Detector(SigmaEngine.from_dirs([rules_dir])).alerts_for([_ev("e1", who=own)])  # off by default

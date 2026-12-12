@@ -20,16 +20,22 @@ MAX_EVENT_IDS = 50
 
 class Detector:
     def __init__(self, engine: SigmaEngine, *, min_level: str = "medium",
-                 dedupe_hours: float = 6.0) -> None:
+                 dedupe_hours: float = 6.0, ignore_principals: list[str] | None = None) -> None:
         if min_level not in LEVEL_RANK:
             raise ValueError(f"min_level must be one of {sorted(LEVEL_RANK, key=LEVEL_RANK.get)}")
         self.engine = engine
         self.min_level = min_level
         self.bucket_s = max(60.0, float(dedupe_hours) * 3600.0)
+        # Principals whose events never raise alerts (the monitor's own role, whose routine
+        # AssumeRole calls would otherwise make it investigate itself). Plain substring match.
+        self.ignore_principals = [p for p in (ignore_principals or []) if p]
 
     def alerts_for(self, events: list[dict[str, Any]]) -> list[NewAlert]:
         groups: dict[tuple[str, str, int], dict[str, Any]] = {}
         for ev in events:
+            who = str(ev.get("principal") or "")
+            if any(p in who for p in self.ignore_principals):
+                continue
             matches = self.engine.match(ev, min_level=self.min_level)
             if not matches:
                 continue

@@ -32,6 +32,7 @@ class ServiceOptions:
     servers_config: str | None = None
     alerts_db: str | None = None
     ingest: bool = True
+    ignore_principals: list[str] | None = None
     ingest_hours: int = 2
     serve_tools: bool = True
     once: bool = False
@@ -78,7 +79,8 @@ async def run_service(opts: ServiceOptions) -> dict[str, Any] | None:
     store = TelemetryStore(store_target, read_only=False)
     alerts = AlertStore(opts.alerts_db or url or DEFAULT_PATH)
     detector = Detector(SigmaEngine.from_dirs(), min_level=opts.config.min_level,
-                        dedupe_hours=opts.config.dedupe_hours)
+                        dedupe_hours=opts.config.dedupe_hours,
+                        ignore_principals=opts.ignore_principals)
     ingest = _ingest_function(store_target, opts.ingest_hours) if opts.ingest else None
     monitor = Monitor(store=store, alerts=alerts, detector=detector, config=opts.config,
                       ingest=ingest)

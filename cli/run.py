@@ -291,11 +291,12 @@ def _run_monitor(args: argparse.Namespace) -> None:
     cfg = MonitorConfig(agent=args.agent, interval_s=args.interval, min_level=args.min_level,
                         dedupe_hours=args.dedupe_hours, max_per_hour=args.max_per_hour,
                         daily_token_cap=args.daily_token_cap, max_attempts=args.max_attempts,
-                        retry_delay_s=args.retry_delay, investigate=not args.dry_run)
+                        retry_delay_s=args.retry_delay, investigate=not args.dry_run,
+                        verbose=args.verbose)
     opts = ServiceOptions(config=cfg, servers_config=args.servers_config,
                           alerts_db=args.alerts_db, ingest=not args.no_ingest,
                           ingest_hours=args.ingest_hours, serve_tools=not args.no_serve_tools,
-                          once=args.once)
+                          ignore_principals=args.ignore_principal, once=args.once)
     try:
         summary = asyncio.run(run_service(opts))
     except (ValueError, TimeoutError, FileNotFoundError) as exc:
@@ -515,6 +516,11 @@ def main() -> None:
     mo.add_argument("--max-attempts", type=int, default=2, help="Tries per alert before 'failed'")
     mo.add_argument("--retry-delay", type=float, default=120.0,
                     help="Seconds a failed alert waits before its next try")
+    mo.add_argument("--ignore-principal", action="append", default=[], metavar="TEXT",
+                    help="Never alert on events whose principal contains TEXT (repeatable); "
+                         "use for the monitor's own role")
+    mo.add_argument("--verbose", action="store_true",
+                    help="Stream every agent step (tool calls, tokens) to the log")
     mo.add_argument("--no-ingest", action="store_true",
                     help="Do not pull CloudTrail (use what is already in the store)")
     mo.add_argument("--ingest-hours", type=int, default=2, help="CloudTrail lookback per pull")
