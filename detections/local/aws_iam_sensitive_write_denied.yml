@@ -1,0 +1,45 @@
+title: AWS Sensitive IAM Write Denied
+id: 8799287c-44f6-41e8-8063-04cd3dd7d62a
+status: experimental
+description: |
+    Detects a denied attempt to create credentials or change permissions in IAM.
+    A principal probing for privileges it does not have (CreateAccessKey,
+    PutUserPolicy, AttachRolePolicy, ...) often fails before it succeeds.
+references:
+    - https://docs.aws.amazon.com/IAM/latest/UserGuide/troubleshoot_access-denied.html
+author: security-harness
+date: 2026-12-08
+tags:
+    - attack.privilege-escalation
+    - attack.persistence
+    - attack.t1098
+logsource:
+    product: aws
+    service: cloudtrail
+detection:
+    selection_source:
+        eventSource: iam.amazonaws.com
+        eventName:
+            - CreateAccessKey
+            - CreateLoginProfile
+            - UpdateLoginProfile
+            - CreateUser
+            - PutUserPolicy
+            - PutRolePolicy
+            - PutGroupPolicy
+            - AttachUserPolicy
+            - AttachRolePolicy
+            - AttachGroupPolicy
+            - AddUserToGroup
+            - UpdateAssumeRolePolicy
+            - CreatePolicyVersion
+            - SetDefaultPolicyVersion
+    selection_denied:
+        errorCode:
+            - AccessDenied
+            - '*UnauthorizedOperation'
+    condition: all of selection_*
+falsepositives:
+    - Automation or users running with deliberately narrow permissions
+    - Misconfigured deployment pipelines
+level: medium

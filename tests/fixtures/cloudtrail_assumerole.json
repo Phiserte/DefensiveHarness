@@ -1,0 +1,66 @@
+[
+  {
+    "eventID": "evt-login",
+    "eventTime": "2026-11-11T08:00:00Z",
+    "eventName": "ConsoleLogin",
+    "userIdentity": {"arn": "arn:aws:iam::123456789012:user/alice", "accessKeyId": "AKIAALICE0000000001"}
+  },
+  {
+    "eventID": "evt-hop1",
+    "eventTime": "2026-11-11T08:05:00Z",
+    "eventName": "AssumeRole",
+    "userIdentity": {"arn": "arn:aws:iam::123456789012:user/alice", "accessKeyId": "AKIAALICE0000000001"},
+    "requestParameters": {"roleArn": "arn:aws:iam::123456789012:role/DeployRole", "roleSessionName": "alice-deploy"},
+    "responseElements": {
+      "credentials": {"accessKeyId": "ASIADEPLOY0000000001"},
+      "assumedRoleUser": {"arn": "arn:aws:sts::123456789012:assumed-role/DeployRole/alice-deploy"}
+    }
+  },
+  {
+    "eventID": "evt-hop1",
+    "eventTime": "2026-11-11T08:05:00Z",
+    "eventName": "AssumeRole",
+    "userIdentity": {"arn": "arn:aws:iam::123456789012:user/alice", "accessKeyId": "AKIAALICE0000000001"},
+    "requestParameters": {"roleArn": "arn:aws:iam::123456789012:role/DeployRole", "roleSessionName": "alice-deploy"},
+    "responseElements": {
+      "credentials": {"accessKeyId": "ASIADEPLOY0000000001"},
+      "assumedRoleUser": {"arn": "arn:aws:sts::123456789012:assumed-role/DeployRole/alice-deploy"}
+    }
+  },
+  {
+    "eventID": "evt-hop2",
+    "eventTime": "2026-11-11T08:10:00Z",
+    "eventName": "AssumeRole",
+    "userIdentity": {"arn": "arn:aws:sts::123456789012:assumed-role/DeployRole/alice-deploy", "accessKeyId": "ASIADEPLOY0000000001"},
+    "requestParameters": {"roleArn": "arn:aws:iam::123456789012:role/AdminRole", "roleSessionName": "hop2"},
+    "responseElements": {
+      "credentials": {"accessKeyId": "ASIAADMIN00000000001"},
+      "assumedRoleUser": {"arn": "arn:aws:sts::123456789012:assumed-role/AdminRole/hop2"}
+    }
+  },
+  {
+    "event_id": "evt-hop3-xacct",
+    "event_time": "2026-11-11T08:15:00Z",
+    "event_name": "AssumeRole",
+    "user_identity": {"arn": "arn:aws:sts::123456789012:assumed-role/AdminRole/hop2", "access_key_id": "ASIAADMIN00000000001"},
+    "request_parameters": {"role_arn": "arn:aws:iam::999988887777:role/CrossAcctRole", "role_session_name": "x-acct"},
+    "response_elements": {
+      "credentials": {"access_key_id": "ASIAXACCT00000000001"},
+      "assumedRoleUser": {"arn": "arn:aws:sts::999988887777:assumed-role/CrossAcctRole/x-acct"}
+    }
+  },
+  {
+    "eventID": "evt-failed",
+    "eventTime": "2026-11-11T08:20:00Z",
+    "eventName": "AssumeRole",
+    "userIdentity": {"arn": "arn:aws:iam::123456789012:user/alice", "accessKeyId": "AKIAALICE0000000001"},
+    "requestParameters": {"roleArn": "arn:aws:iam::123456789012:role/ForbiddenRole", "roleSessionName": "nope"},
+    "errorCode": "AccessDenied"
+  },
+  {
+    "eventID": "evt-noise",
+    "eventTime": "2026-11-11T08:25:00Z",
+    "eventName": "DescribeInstances",
+    "userIdentity": {"arn": "arn:aws:iam::123456789012:user/alice", "accessKeyId": "AKIAALICE0000000001"}
+  }
+]

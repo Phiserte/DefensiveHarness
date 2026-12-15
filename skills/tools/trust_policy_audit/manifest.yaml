@@ -1,0 +1,24 @@
+name: trust_policy_audit
+kind: tool
+version: 1
+entrypoint: runner.py:run
+read_only: true            # reads the IAM snapshot only
+escalation: none           # never acts on a live target
+requires_target: false
+
+parameters:
+  type: object
+  properties:
+    role:
+      type: string
+      description: Optional role name or ARN to audit just one role. Empty = all roles.
+    include_service_roles:
+      type: boolean
+      default: false
+      description: Include AWS service-linked roles (usually noise).
+    min_severity:
+      type: string
+      enum: [info, low, medium, high, critical]
+      default: low
+      description: Only report findings at or above this severity.
+  additionalProperties: false

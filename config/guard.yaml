@@ -1,0 +1,21 @@
+# Content guard: checks attacker-controllable text in tool results (userAgent,
+# roleSessionName, requestParameters, ...) for prompt injection before an agent
+# reads it. Flagged text is wrapped as {"untrusted_text": ...} and reported as an
+# `injection_attempt` finding; nothing is dropped. See src/harness/guard/.
+#
+# backend: "module:function" returning a ContentGuard. To swap detectors, write
+#   src/harness/guard/<name>.py (a class with `name` + `scan(texts)`, and a
+#   `build(options)` factory) and change this one line. Built in:
+#     harness.guard.noop:build        flags nothing (no behaviour change)
+#     harness.guard.heuristic:build   regex baseline for obvious phrasing
+# options: passed to build() (e.g. guardrail id, model path, threshold).
+#
+# If the guard errors or times out, results still go through with a `coverage`
+# finding saying they were not checked. A bad backend here fails at startup.
+
+backend: harness.guard.noop:build
+options: {}
+
+timeout_s: 10         # max seconds one scan may take
+min_length: 12        # shorter strings are not scanned
+max_texts: 200        # max strings scanned per tool result
