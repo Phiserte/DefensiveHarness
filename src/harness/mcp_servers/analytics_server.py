@@ -20,6 +20,7 @@ from mcp.server.mcpserver import MCPServer
 from mcp_types import ToolAnnotations
 
 from harness.analysis.baseline import build_baseline, compare
+from harness.analysis.rolechain import trace_actor
 from harness.ingest.store import HARD_ROW_CAP, EventFilter, TelemetryStore
 from harness.mcp_servers.common import (
     bounded_hours,
@@ -30,7 +31,6 @@ from harness.mcp_servers.common import (
     to_iso,
     utcnow,
 )
-from harness.analysis.rolechain import trace_actor
 
 SOURCE_TRACE = "rules:rolechain-v1"
 SOURCE_BASELINE = "rules:baseline-v1"

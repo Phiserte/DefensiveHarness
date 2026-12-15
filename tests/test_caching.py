@@ -117,9 +117,17 @@ def test_expired_entry_is_fetched_again(monkeypatch):
     bus, client = _bus(ttl=10)
     clock = [1000.0]
     monkeypatch.setattr("harness.toolbus.bus.time.monotonic", lambda: clock[0])
-    _call(bus, _ctx(), event_id="e1")
+
+    def ctx():
+        # RunContext.started binds the real clock, so pin it to the fake one; otherwise the
+        # time budget depends on the machine's uptime (fails on a freshly booted CI runner).
+        c = _ctx()
+        c.started = clock[0]
+        return c
+
+    _call(bus, ctx(), event_id="e1")
     clock[0] += 11
-    _call(bus, _ctx(), event_id="e1")
+    _call(bus, ctx(), event_id="e1")
     assert client.calls == 2
 
 
